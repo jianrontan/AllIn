@@ -10,6 +10,32 @@ wasn't caught earlier, retrain impact, and lessons. Append new bugs at the top.
 
 ---
 
+## BUG-036 — A sub-stack custom raise was shown as "All-in"
+
+- **Date:** 2026-12-16 · **Area:** live game display (`src/game/game_session.py`
+  action log, `frontend/src/pages/AiGame.jsx`) · **Severity:** low (display only; play
+  and stored data were as designed) · **Status:** fixed on branch rust-core; live (main)
+  still shows it until the v3 deploy or a cherry-pick
+- **Summary:** facing a 29.7 BB river bet with 85.2 BB behind, a custom raise to 62 BB
+  (23.2 BB left) was labelled "All-in 62 BB" in the action log and the seat pill.
+- **Root cause:** no sized raise was legal there (the smallest tier was below the
+  min-raise, the rest cost more than the stack), so `apply_action` snapped the custom
+  raise to the only aggressive grid action, `allin`, and wrote that to the action log.
+  The log stores the grid action on purpose, since `exploitation/replay.py` rebuilds
+  pattern chars from it, and the UI printed its verb. The code comment claimed this path
+  only happens with ~<1 BB behind; it can leave about a quarter of the stack. The preflop
+  cap jam (`capped_pj`) snaps a sub-stack custom 5-bet the same way.
+- **Fix:** the logged action stays `allin` (the key and replay are unchanged), but when
+  the player still has chips behind the entry gets `verb: 'raise'|'bet'`; the public
+  view passes it through and the UI shows "Raise 62 BB" with the raise colour. The
+  comment was corrected. Test: `test_substack_raise_snapped_to_allin_keeps_its_verb`
+  (fails on the old code).
+- **Not changed:** the bot still keys that raise as the all-in edge `a`, the nearest
+  trained action, so it answers it like a near-jam (fold or call). With ~0.2 SPR left
+  that is close to right, but the bot cannot re-raise the last chips.
+- **Lesson:** a field used both as training data and as display text will drift; give
+  the display its own field.
+
 ## BUG-035 — `train_dbr.py --workers 1` would rescale D's regrets with the wrong clock
 
 - **Date:** 2026-11-25 · **Area:** DBR training (`scripts/train_dbr.py`, Rust native

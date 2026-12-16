@@ -537,10 +537,13 @@ class GameSession:
                 # edge prevents a near-shove from being mis-recorded as 'a' (BUG-016).
                 grid = self._node_grid(legal, include_allin=False)
                 if not grid:
-                    # Degenerate: NO sized bet/raise is legal (every tier clamped to
-                    # all-in -- ~<1 BB effective behind). There's no sized char to snap
-                    # to, and the custom is a near-shove with nothing else available, so
-                    # record it as all-in directly (honest: it commits ~everything).
+                    # NO sized bet/raise is legal: each tier is either below the
+                    # min-raise or costs more than the stack, so 'allin' is the only
+                    # aggressive grid action. This is not only the ~<1 BB case: facing a
+                    # big river bet, a raise can leave ~25% of the stack behind (BUG-036).
+                    # There's no sized char to snap to, so the key records the all-in
+                    # edge 'a' (the nearest trained action); the action log adds a
+                    # 'verb' so the UI still shows the real bet/raise.
                     char = action_char('allin')
                     snapped_action = 'allin'
                 else:
@@ -633,13 +636,21 @@ class GameSession:
             d['opp_range'] = new_opp_range
         if new_bot_range is not None:
             d['bot_range'] = new_bot_range
-        d['action_log'].append({
+        entry = {
             'player': player,
             'street': _STREET_NAMES[min(d['street'], 3)],
             'action': (snapped_action if snapped_action not in ('check', 'call', 'fold')
                        else action) if (custom or cap_jam) else action,
             'chips': round(cost, 2),
-        })
+        }
+        # The logged action is the GRID action (replay.py rebuilds pattern chars from it),
+        # so a sub-stack bet snapped to 'allin' (no sized tier legal, or the preflop cap
+        # jam) stays 'allin' there. 'verb' tells the UI what the player actually did,
+        # so it doesn't show "All-in" while chips remain behind (BUG-036).
+        behind = d['p0_stack'] if player == 0 else d['p1_stack']
+        if entry['action'] == 'allin' and behind > 1e-9:
+            entry['verb'] = 'bet' if (d['street'] > 0 and action.startswith('bet_')) else 'raise'
+        d['action_log'].append(entry)
 
         # An off-grid human bet leaves a blended response for the bot to consume
         # on its immediate next decision; any other action clears it.
@@ -972,6 +983,7 @@ class GameSession:
             'street': e['street'],
             'action': e['action'],
             'chips': e['chips'],
+            **({'verb': e['verb']} if 'verb' in e else {}),
         } for e in d['action_log']]
 
         return {

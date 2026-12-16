@@ -62,7 +62,11 @@ const actionVerb = (action, street) => {
 
 // Action-log verb: drops the small/medium/large size word (the exact size is
 // already shown as the BB amount), so the log reads "Raise 3 BB", "Bet 4.6 BB".
-const logVerb = (action, street) => {
+// `verb` ('bet'|'raise') is set when the logged grid action is 'allin' but the
+// player kept chips behind (a sub-stack bet snapped to the all-in edge): show what
+// they actually did, not "All-in" (BUG-036).
+const logVerb = (action, street, verb) => {
+    if (verb) return verb === 'bet' && street !== 'preflop' ? 'Bet' : 'Raise';
     if (action.startsWith('raise_')) return 'Raise';
     if (action.startsWith('bet_')) return street === 'preflop' ? 'Raise' : 'Bet';
     return ACTION_VERB[action] || action;     // fold / check / call / all-in
@@ -139,8 +143,9 @@ function LastActionPill({ entry }) {
     return (
         <span key={`${entry.action}|${entry.chips}|${entry.street}`}
             className={'px-2 py-0.5 rounded-full text-xs font-medium ' +
-                'animate-[lastActionIn_220ms_ease-out] ' + lastActionTone(entry.action)}>
-            {logVerb(entry.action, entry.street)}{amt}
+                'animate-[lastActionIn_220ms_ease-out] ' +
+                lastActionTone(entry.verb ? `${entry.verb}_` : entry.action)}>
+            {logVerb(entry.action, entry.street, entry.verb)}{amt}
         </span>
     );
 }
@@ -817,7 +822,7 @@ function AiGame() {
                                             ? 'text-emerald-400' : 'text-amber-400'}>
                                             {e.seat}
                                         </span>
-                                        {' '}· {e.street} · {logVerb(e.action, e.street)}
+                                        {' '}· {e.street} · {logVerb(e.action, e.street, e.verb)}
                                         {e.chips > 0 ? ` ${fmtBB(e.chips)} BB` : ''}
                                     </div>
                                 ))}
