@@ -1364,6 +1364,37 @@ All in mbb/hand; H2H is AIVAT over 6 seeds (1601–1606) × 40k hands with `--de
   +124 is a ceiling; live A/B is the real test. The log's trailing "~0 today is
   EXPECTED" line is stale text in `measure_exploit.py`; the on-arm does apply the tilt.
 
+#### Step C rerun with the pooled rebuild (2026-12-16): passes in-sample
+
+Fork `dbr_20261216_pooled_p10_s3` (P_max 1, s 3, pooled alpha 10, 48M from D; 57 min,
+peak 5.3 GiB). Run under `eval_runs/20261216_stepC2/`: 12 seeds (1601–1612) × 40k
+hands per arm vs the fit-set human model; the control reuses 1601–1606 and adds
+1607–1612.
+
+| Arm vs fit-set model | AIVAT mbb/hand |
+|---|---:|
+| Pooled rebuild | +922 ± 29 |
+| Zero-bias control | +379 ± 23 |
+| **Gain** | **+543 ± 37 (z 14.7; all 12 seeds +419 to +646)** |
+
+- Passes the step C margin (≥ +20 at ≥ 2 SE) by a wide margin. In-sample: the test
+  opponent is the human model built from the same fit counts the fork trained against,
+  so this is the ceiling, not the expected live gain.
+- Strategy shift vs the control: mean TV 0.146 (the .5 fork: 0.046–0.050), and now
+  larger at postflop spots facing human data than elsewhere (visit-matched ratio flop
+  1.41, turn 1.14, river 1.20; preflop 0.84).
+
+**Pre-registered before running (2026-12-16, 19:45):**
+- **Step D (held-out gain):** pooled rebuild and the control, each vs the held-out
+  population model (the 4 held-out players, 4,023 decisions, never seen in training),
+  12 seeds (1601–1612) × 40k hands per arm. Pass: gain ≥ +20 at ≥ 2 SE.
+- **Step E (cost vs D):** pooled rebuild vs D, paired AIVAT H2H, 6 seeds (1601–1606) ×
+  40k. Pass: 95% lower bound above −50. Paired LBR, 40k hands (seeds 777–780 × 10k)
+  for both D and the rebuild. Pass: rebuild − D not worse at 2 SE. A large LBR
+  increase is expected (the fork resets averages, and the dose exploits); if it is
+  significant, DBR does not ship as the base without a fix (longer fork or a share of
+  D's averages).
+
 #### Pooled counts for the DBR rebuild (2026-12-16; built ahead of step C, per the rebuild-once rule)
 
 `export_dbr_counts.py --estimator pooled-eb-v1 --pool-alpha 10` replaces exact-spot
