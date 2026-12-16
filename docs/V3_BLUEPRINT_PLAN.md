@@ -1312,6 +1312,28 @@ baseline, free value passed up, no (1-q) scale, free-policy sampling, bot seat f
 tied to the updater, opponent merge discarded); each is now caught. Four of them
 passed the previous suite.
 
+#### Step A — signal check (2026-12-16): no human-model signal
+
+Compared the corrected P_max .5 fork with the zero-bias control on 1,323,295 common bot
+keys. "Responding" keys are the bot's spots one action after a human-data spot (other
+seat, same street and public context); TV is averaged within visit-count bins so busy
+and rare spots are compared fairly.
+
+| Street | Responding keys | Visit-matched TV(.5, control): responding vs elsewhere |
+|---|---:|---|
+| Preflop | 23,486 | 0.047 vs 0.046 |
+| Flop | 160,062 | 0.053 vs 0.045 (1.18×) |
+| Turn | 247,370 | 0.050 vs 0.050 |
+| River | 47,049 | 0.020 vs 0.021 |
+
+No dose-response either: mean TV is 0.046–0.050 whether 1 or 32+ human decisions sit
+behind the spot. The ~0.05 difference is fork-to-fork noise, not the model; exact-spot
+counts (median 1 decision) are too thin to steer training. Coverage is fine: in 30k
+hands per fork against D, every bot lookup read a fresh DBR average (no D fallback, no
+untrained key). Prediction: step C fails, triggering the 2026-12-16 rebuild-once rule.
+Step C still runs formally (queued with the tilt rerun, step B and paired LBR in
+`analysis/blueprints_rs/eval_runs/20261216_stepBC/`, with the step A scripts).
+
 ### Evaluation for these arms
 
 - **Power:** paired AIVAT H2H has SE ≈ ±30 mbb/hand at 240k hands, so |t| > 2 only
