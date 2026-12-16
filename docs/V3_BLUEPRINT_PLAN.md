@@ -1334,6 +1334,36 @@ untrained key). Prediction: step C fails, triggering the 2026-12-16 rebuild-once
 Step C still runs formally (queued with the tilt rerun, step B and paired LBR in
 `analysis/blueprints_rs/eval_runs/20261216_stepBC/`, with the step A scripts).
 
+#### Tilt rerun, step B and step C (2026-12-16)
+
+Run under `eval_runs/20261216_stepBC/` (git-ignored; 31 jobs, ~2 h at 10 concurrent).
+All in mbb/hand; H2H is AIVAT over 6 seeds (1601–1606) × 40k hands with `--deal-seed`.
+
+| Test | Result | Margin | Verdict |
+|---|---|---|---|
+| Tilt scoreboard on D (11 known players × 1k hands, in-sample) | +124 ± 53 pooled AIVAT (raw +45 ± 65); 9 of 11 players positive | keep the tilt unless it is losing | **keep the tilt** |
+| B: zero-bias control vs D, H2H | +55 ± 29 (95% lower bound −1) | lower bound > −50 | pass |
+| B: paired LBR (seed 777, 10k) | D 549, control 910; control − D +361 ± 193 (1.9 SE) | no worse within noise | pass on the letter, but a warning (below) |
+| C: DBR P_max .5 vs the fit-set human model | +402 ± 32 | — | — |
+| C: control vs the fit-set human model | +406 ± 33 | — | — |
+| C: gain (DBR − control) | −5 ± 46 (per seed 0, −129, −89, +62, +163, −35) | ≥ +20 at ≥ 2 SE | **fail** |
+
+- **Step C failed even in-sample,** against the model DBR trained on, as step A
+  predicted. Per decision 2 the pooled rebuild runs once (P_max 1, s 3, pooled alpha 10,
+  48M from D; started 17:40) and step C reruns once.
+- **The step C test was underpowered:** per-arm SE ±32, so the difference has ±46, and
+  "≥ 2 SE" needs a measured gain of ~+92. The rerun doubles both arms to 12 seeds
+  (1601–1612; the control adds 1607–1612): difference SE ≈ ±32, so ≈ +65 passes. Same
+  margin, same model, run once.
+- **The control's LBR warning:** the fork resets the average strategy, so the control
+  serves a 48M-iteration average of the current iterates instead of D's 1.6B average.
+  That plausibly costs exploitability (LBR) while H2H stays level or better. Not
+  significant at 2 SE here; if any DBR bot passes C, a larger paired LBR (≥ 40k hands)
+  against D is required before it can ship.
+- **Tilt caveat:** in-sample (each player is simulated from their own fitted model), so
+  +124 is a ceiling; live A/B is the real test. The log's trailing "~0 today is
+  EXPECTED" line is stale text in `measure_exploit.py`; the on-arm does apply the tilt.
+
 #### Pooled counts for the DBR rebuild (2026-12-16; built ahead of step C, per the rebuild-once rule)
 
 `export_dbr_counts.py --estimator pooled-eb-v1 --pool-alpha 10` replaces exact-spot
