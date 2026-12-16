@@ -1423,7 +1423,7 @@ Run under `eval_runs/20261216_stepDE/` (37 jobs, ~2 h). AIVAT mbb/hand.
   need far more human data (held-out decisions in the tens of thousands) and a fork
   that keeps D's averages.
 
-#### Step F — the full stack on D, layer by layer (pre-registered 2026-12-16, 23:50; running)
+#### Step F — the full stack on D, layer by layer (pre-registered 2026-12-16, 23:50; done 2026-12-17: all layers kept)
 
 Harness `backend/bot/scripts/measure_stack_layers.py`: the live `GameSession` path
 (uncapped re-raises, the served `RiverSubgameSolver` with its guards, purify 0.01),
@@ -1461,6 +1461,40 @@ increment), so the expected SE per increment is ~20–45 mbb/hand.
 3. **Human layers together (A4 − A1):** same rule; also report the full stack (A4 − A0).
 4. Increments use AIVAT when it lowers the variance, else raw. The interval does not
    prove a small gain; live A/B stays the EV oracle.
+
+**Results (2026-12-17, 05:50; all 40 jobs clean).** mbb/hand, bot's perspective; each
+increment is the paired difference to the arm before it (AIVAT, ±1 SE).
+
+| Increment | vs held-out model (54k) | vs D itself (26k) | Verdict |
+|---|---|---|---|
+| +river solver (A1 − A0) | +22 ± 25 | +58 ± 40 | keep |
+| +exploit read (A2 − A1) | +5 ± 9 (103 hands changed) | −21 ± 16 (z −1.4; 60 hands changed) | keep (not significantly losing) |
+| +jam read (A3 − A2) | +0 ± 4 (13 hands changed) | +4 ± 8 | keep |
+| +tilt (A4 − A3) | **+92 ± 25 (z 3.6)** | +66 ± 36 | keep |
+| **Human layers (A4 − A1)** | **+96 ± 27 (z 3.6)** | +48 ± 40 | keep |
+| **Full stack (A4 − A0)** | **+119 ± 34 (z 3.5)** | +106 ± 52 | — |
+
+- **Rule 1 (functional): pass.** No solver fallbacks, errors or zero-reach spots in any
+  arm. Against the model: 4,604 river solves in A1 (490 changed the blueprint's
+  action), 147 jam-read decisions in A3, and the tilt changed 6,673 hands (12%).
+- **Rules 2–3: pass.** No layer is significantly losing against either opponent. The
+  human layers together win out-of-sample against players the bot's models never saw
+  (+96 ± 27); against D they are not significantly different from zero.
+- **The tilt carries almost all of the human-layer gain.** Out-of-sample it gains
+  +92 ± 25, close to the in-sample tilt scoreboard (+124 ± 53).
+- **The exploit read and the jam read barely act here.** The read changed 0.2% of
+  hands, and the jam read 13 of 54k hands vs the model. Reasons: every river solve took
+  the gadget's `auto` exploit path (no clamps), the read mostly agrees with the
+  blueprint after population shrinkage, and the model opponent rarely jams on the
+  flop/turn. Their value stays as measured in V3.11 (logged human jams); this test only
+  shows they do no harm in the combined stack.
+- **The river solver on D:** +22 ± 25 / +58 ± 40, positive but not resolved, as
+  expected from 1,041 changed hands in 54k.
+- Caveat: the opponents are models (the held-out population model, and D itself), not
+  humans. Live A/B remains the EV oracle.
+
+**Verdict:** v3 ships as the full stack (D1.6B + river solver + exploit read + jam
+read + tilt). Next: step G (hardening on the Micro profile).
 
 #### Pooled counts for the DBR rebuild (2026-12-16; built ahead of step C, per the rebuild-once rule)
 
