@@ -2189,5 +2189,20 @@ v2 (+392 ± 31) head-to-head. Equal iterations are not equal training across
 abstractions (D has ~3.3× C's info sets), so each arm was compared near its own plateau
 (see "Overnight checks").
 
+Decided 2026-12-16 (the four open questions from the 2026-11-25 review):
+1. **DBR margins (set before any test).** Cost: DBR's 95% lower bound vs D above
+   −50 mbb/hand in paired AIVAT H2H, and paired LBR no worse within its noise.
+   Gain: at least +20 mbb/hand over the zero-bias control at ≥ 2 SE (step C
+   in-sample, step D held-out).
+2. **If step C shows no gain:** rebuild DBR once (pooled counts with backoff to
+   coarser spots, plus a stronger dose), retrain one fork, rerun step C once; if it
+   still fails, drop DBR from v3 (ship D + river solver + jam read).
+3. **Safety anchor:** if a DBR bot ships, the river safe gadget, range tracker and
+   HumanModel prior stay anchored to frozen D, provided the Micro profile (1 GB,
+   ~0.25 vCPU) handles two blueprints; measure in step G, revisit if it does not.
+4. **Exploitation at v3 launch:** on (exploit read + jam read), after the corrected
+   ~2 h tilt scoreboard rerun on D. Keep the pre-river tilt only if it is not losing;
+   otherwise launch with the tilt off.
+
 Still open:
 - Phase 7 deployment, which needs its own sign-off.
