@@ -1423,6 +1423,44 @@ Run under `eval_runs/20261216_stepDE/` (37 jobs, ~2 h). AIVAT mbb/hand.
   need far more human data (held-out decisions in the tens of thousands) and a fork
   that keeps D's averages.
 
+#### Step F — the full stack on D, layer by layer (pre-registered 2026-12-16, 23:50; running)
+
+Harness `backend/bot/scripts/measure_stack_layers.py`: the live `GameSession` path
+(uncapped re-raises, the served `RiverSubgameSolver` with its guards, purify 0.01),
+every hand played once per arm with the same deck and per-decision RNG reseeds, so
+consecutive arms differ only where the added layer changes an action. AIVAT draws are
+reseeded per hand, so identical hands get identical corrections. Arms (cumulative):
+
+| Arm | Adds |
+|---|---|
+| A0 | D + guards; river solve off |
+| A1 | the river solver (safe gadget `auto`) |
+| A2 | the exploit read (tracker model = the human model; the bot's own range stays on the blueprint) |
+| A3 | the jam read |
+| A4 | the pre-river tilt (delta 0.05) = the full v3 stack |
+
+Out-of-sample by construction: the bot's human model is the 11 fit players' population
+model, and its jam read is refit on those players' 5,108 hands only. The opponent never
+was in either:
+- **Held-out model:** the 4 held-out players' population model, with the voluntary shove
+  capped at the human shove rate (as in `h2h_eval.py`). 40 seeds × 2k hands = 80k hands.
+- **Blueprint opponent:** D itself (GTO-ish), the cost check for the human layers.
+  20 seeds × 2k = 40k hands.
+
+Queue `eval_runs/20261216_stepF/` (60 jobs, 10 concurrent, ~6 h). The 200-hand pilots
+showed the layers fire rarely (river solves in ~8–10% of hands, the tilt changes ~10%),
+and the hands where they do are high-variance (per-hand SD ~5k–13k mbb on the
+increment), so the expected SE per increment is ~20–45 mbb/hand.
+
+**Rules, set before results (per decision 4, "keep unless losing"):**
+1. **Functional:** no solver fallbacks or errors in any arm; each layer fires (river
+   solves in A1+, jam-read decisions in A3+ against the model, tilt divergences in A4).
+2. **Per layer:** drop a layer if its increment is significantly losing (95% upper
+   bound < 0) against either opponent. Otherwise keep it, and report the interval.
+3. **Human layers together (A4 − A1):** same rule; also report the full stack (A4 − A0).
+4. Increments use AIVAT when it lowers the variance, else raw. The interval does not
+   prove a small gain; live A/B stays the EV oracle.
+
 #### Pooled counts for the DBR rebuild (2026-12-16; built ahead of step C, per the rebuild-once rule)
 
 `export_dbr_counts.py --estimator pooled-eb-v1 --pool-alpha 10` replaces exact-spot
