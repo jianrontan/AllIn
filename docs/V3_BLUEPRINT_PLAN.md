@@ -1443,11 +1443,12 @@ Out-of-sample by construction: the bot's human model is the 11 fit players' popu
 model, and its jam read is refit on those players' 5,108 hands only. The opponent never
 was in either:
 - **Held-out model:** the 4 held-out players' population model, with the voluntary shove
-  capped at the human shove rate (as in `h2h_eval.py`). 40 seeds × 2k hands = 80k hands.
+  capped at the human shove rate (as in `h2h_eval.py`). 27 seeds (1601–1627) × 2k hands = 54k hands.
 - **Blueprint opponent:** D itself (GTO-ish), the cost check for the human layers.
-  20 seeds × 2k = 40k hands.
+  13 seeds (1601–1613) × 2k = 26k hands.
 
-Queue `eval_runs/20261216_stepF/` (60 jobs, 10 concurrent, ~6 h). The 200-hand pilots
+Queue `eval_runs/20261216_stepF/` (40 jobs, 10 concurrent, ~6 h; trimmed from 60 at
+23:58, before any job finished, because the measured speed under load is ~2.7 s/hand). The 200-hand pilots
 showed the layers fire rarely (river solves in ~8–10% of hands, the tilt changes ~10%),
 and the hands where they do are high-variance (per-hand SD ~5k–13k mbb on the
 increment), so the expected SE per increment is ~20–45 mbb/hand.
