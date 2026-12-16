@@ -1395,6 +1395,34 @@ hands per arm vs the fit-set human model; the control reuses 1601–1606 and add
   significant, DBR does not ship as the base without a fix (longer fork or a share of
   D's averages).
 
+#### Steps D and E (2026-12-16): DBR fails both; DBR is out of v3
+
+Run under `eval_runs/20261216_stepDE/` (37 jobs, ~2 h). AIVAT mbb/hand.
+
+| Test | Result | Pre-registered margin | Verdict |
+|---|---|---|---|
+| D: pooled rebuild vs held-out model | +254 ± 25 | — | — |
+| D: control vs held-out model | +223 ± 22 | — | — |
+| **D: held-out gain** | **+31 ± 33 (z 0.9)**; per seed 6, 62, 65, −83, 164, −17, −54, 21, 114, 164, −48, −18 | ≥ +20 at ≥ 2 SE | **fail** |
+| **E: pooled rebuild vs D, H2H** | **−103 ± 33** (95% lower bound −167); 6 seeds −157 to +4 | lower bound > −50 | **fail** |
+| **E: paired LBR, 40k hands** | D 735, rebuild 1,119 (per seed D 549/1168/602/621, rebuild 1029/1375/1270/801); rebuild − D **+384 ± 132 (z 2.9)** | not worse at 2 SE | **fail** |
+
+- **The in-sample gain did not carry over:** +543 against the fit-set players' model,
+  +31 ± 33 against the held-out players' model. DBR learned the 11 fit players, not
+  humans in general. Caveat: the held-out model has only 4,023 decisions, so at most
+  spots HumanModel shrinks it toward the blueprint (alpha_pop 160); it understates how
+  differently those players play. But the control still beats it by +223, so it does
+  differ from D, and DBR did not find that difference.
+- **And it costs:** −103 vs D head-to-head and +384 LBR. Most of the cost is
+  the fork itself (the control alone: LBR +361 ± 193 vs D) plus the exploit dose.
+- **Decision (rule 2, 2026-12-16):** the one rebuild has been run and DBR fails the
+  held-out and cost gates, so DBR is dropped from v3. v3 = D1.6B + river solver
+  (safe gadget `auto`) + exploit read + jam read + pre-river tilt (kept, +124 ± 53).
+  The safety-anchor question (decision 3) is moot: there is one blueprint. The DBR
+  code, caches and forks stay in the repo as a recorded dead end; a revival would
+  need far more human data (held-out decisions in the tens of thousands) and a fork
+  that keeps D's averages.
+
 #### Pooled counts for the DBR rebuild (2026-12-16; built ahead of step C, per the rebuild-once rule)
 
 `export_dbr_counts.py --estimator pooled-eb-v1 --pool-alpha 10` replaces exact-spot
