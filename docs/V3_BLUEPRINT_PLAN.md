@@ -1334,6 +1334,33 @@ untrained key). Prediction: step C fails, triggering the 2026-12-16 rebuild-once
 Step C still runs formally (queued with the tilt rerun, step B and paired LBR in
 `analysis/blueprints_rs/eval_runs/20261216_stepBC/`, with the step A scripts).
 
+#### Pooled counts for the DBR rebuild (2026-12-16; built ahead of step C, per the rebuild-once rule)
+
+`export_dbr_counts.py --estimator pooled-eb-v1 --pool-alpha 10` replaces exact-spot
+counts with the live human model's backoff, minus its blueprint rung: the exact spot
+shrinks toward "+ action faced" (strength × position × street × faced action), which
+shrinks toward "strength × position × street", each with EB strength alpha. Pooled
+evidence counts as at most alpha observations:
+`n_eff(rung) = n(rung) + min(alpha, n_eff(parent))`, so a spot with no direct data has
+n_eff ≤ alpha. The cache stores pseudo-counts `n_eff × p` for every base key, so the
+Rust mixture `q = P_max · n_eff / (s + n_eff)` is unchanged (Rust only accepts the
+new estimator name and records it in the fork metadata). Same anonymous split
+(identical `split_sha256`); all 1,449,618 D keys get a row (every strength × position
+× street group has data); the cache is 179 MB.
+
+Held-out-decision-weighted q:
+
+| Setting | Exact-spot counts | Pooled (alpha 10) |
+|---|---:|---:|
+| P_max .5, s 10 | 0.117 | 0.290 |
+| P_max 1, s 3 | 0.375 | 0.816 |
+
+Rebuild fork, if step C fails as step A predicts: P_max 1, s 3, pooled alpha 10, 48M
+iterations from D (same seed and schedule); compare against the existing zero-bias
+control (q = 0, so the cache does not change it). Tests: `tests/test_dbr_pooled_counts.py`
+(hand-computed backoff values, the alpha cap, no-data and preflop pooling) and a parity
+test that Rust forks from a pooled cache.
+
 ### Evaluation for these arms
 
 - **Power:** paired AIVAT H2H has SE ≈ ±30 mbb/hand at 240k hands, so |t| > 2 only

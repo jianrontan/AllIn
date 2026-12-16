@@ -22,7 +22,10 @@ impl DbrModel {
     pub fn load(path: &str) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         let m: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        if m["format"] != "allin-dbr-counts-v1" || m["estimator"] != "empirical-full-v1" {
+        // pooled-eb-v1 writes pseudo-counts (n_eff * p), so the mixture is unchanged.
+        let estimator_ok =
+            m["estimator"] == "empirical-full-v1" || m["estimator"] == "pooled-eb-v1";
+        if m["format"] != "allin-dbr-counts-v1" || !estimator_ok {
             return Err("unsupported DBR count cache format/estimator".into());
         }
         for field in ["base_sha256", "split_sha256"] {
@@ -127,7 +130,9 @@ impl DbrConfig {
         let legacy = self.fork_recipe == ForkRecipe::LegacyResetAll;
         let mut value = json!({"version":if legacy {1} else {2},"p_max":self.p_max,"strength":self.strength,
             "cache_sha1":self.model.digest,"base_sha256":self.model.metadata["base_sha256"],
-            "split_sha256":self.model.metadata["split_sha256"],"estimator":"empirical-full-v1"});
+            "split_sha256":self.model.metadata["split_sha256"],
+            // The cache's own estimator: unchanged ("empirical-full-v1") for older pairs.
+            "estimator":self.model.metadata["estimator"]});
         if !legacy {
             value["fork_recipe"] = json!(self.fork_recipe.name());
         }

@@ -148,6 +148,29 @@ def test_export_is_disjoint_anonymous_and_stamp_bound(base_and_cache,tmp_path):
     with pytest.raises(ValueError,match='overwrite'):export_counts(base,folder,out,.25,711)
 
 
+def test_pooled_export_covers_unobserved_base_keys_and_forks(base_and_cache,tmp_path):
+    from export_dbr_counts import export_counts
+    base,cache=base_and_cache
+    cached=json.loads(cache.read_text());key=next(iter(cached['rows']))
+    folder=tmp_path/'synthetic-models';folder.mkdir()
+    for i in range(4):
+        (folder/f'model_{i}.json').write_text(json.dumps({'stamp':cached['stamp'],
+            'playerId':f'synthetic-owner-{i}','hands':100,'counts':{key:{'c':5,'f':1}}}))
+    out=tmp_path/'pooled'
+    summary=export_counts(base,folder,out,.25,711,'pooled-eb-v1',10.0)
+    fit=json.loads((out/'train.json').read_text())
+    assert fit['estimator']=='pooled-eb-v1' and fit['pool_alpha']==10.0
+    # Pooling reaches base keys with no direct data that share the observed spot's rungs.
+    assert key in fit['rows'] and summary['train_keys']>1
+    # Rust loads the pseudo-counts unchanged and records the estimator in the fork.
+    t=core.Trainer('capped_pj',key_format='spr5a')
+    assert t.fork_dbr(str(base),str(out/'train.json'),.5,10.0)==20
+    state=publish(t,tmp_path/'run',0,{'seed':711})
+    with sqlite3.connect(tmp_path/'run'/state['bot']['path']) as db:
+        dbr=json.loads(db.execute("SELECT value FROM training_metadata WHERE key='dbr'").fetchone()[0])
+    assert dbr['estimator']=='pooled-eb-v1'
+
+
 def test_training_callback_can_request_a_clean_stop(base_and_cache,tmp_path):
     from src.abstractions.abstraction_set import resolve_abstraction_dir
     base,cache=base_and_cache;t=fork(base,cache)

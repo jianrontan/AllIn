@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Export an anonymous player-held-out DBR count cache on a frozen blueprint.
 
-The fixed DBR component is the empirical full-key action frequency. Confidence
-n/(s+n) supplies the shrinkage; applying the serving blueprint posterior again
-would count that shrinkage twice. Unseen/unsupported observations remain free.
+empirical-full-v1 (default): the fixed DBR component is the empirical full-key action
+frequency. Confidence n/(s+n) supplies the shrinkage; applying the serving blueprint
+posterior again would count that shrinkage twice. Unseen/unsupported observations
+remain free.
+pooled-eb-v1: exact-spot counts back off to coarser spots (see pooled_rows), written
+as pseudo-counts so the Rust mixture is unchanged; still no blueprint rung.
 No player identifiers or handles are written to either aggregate output.
 """
 import argparse
@@ -16,7 +19,42 @@ import sys
 BOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BOT))
 from src.storage.blueprint_db import BlueprintDB
-from src.exploitation.opponent_model import blueprint_model_stamp, check_model_stamp
+from src.exploitation.opponent_model import (blueprint_model_stamp, check_model_stamp,
+                                             _levels, _player_levels, _eb)
+
+ESTIMATORS = ('empirical-full-v1', 'pooled-eb-v1')
+
+
+def pooled_rows(train, keys, alpha):
+    """pooled-eb-v1: pseudo-counts n_eff * p for every base key with fit data at any rung.
+
+    p is the live human model's backoff WITHOUT its blueprint rung: the exact spot's counts
+    shrink toward the '+facing' rung (strength x pos x street x action faced), which shrinks
+    toward the strength rung (strength x pos x street), each with EB strength `alpha`. The
+    confidence a rung passes down is capped at alpha pseudo-observations:
+        n_eff(rung) = n(rung) + min(alpha, n_eff(parent)),   n_eff(top) = n(top).
+    So a spot with no direct data carries at most alpha observations of pooled evidence,
+    and DBR's q = P_max * n_eff / (s + n_eff) stays bounded and documented."""
+    if not alpha > 0:
+        raise ValueError('pool alpha must be positive')
+    lv = _player_levels(train)
+    rows = {}
+    for key in keys:
+        so, sf, full = _levels(key)
+        top = lv['so'].get(so)
+        if not top:
+            continue
+        n = sum(top.values())
+        p = {a: v / n for a, v in top.items()}
+        ne = n
+        for rung, rk in (('sf', sf), ('full', full)):
+            c = lv[rung].get(rk, {})
+            p = _eb(c, p, alpha)
+            ne = sum(c.values()) + min(alpha, ne)
+        row = {a: float(f'{ne * q:.9g}') for a, q in p.items() if q > 0}
+        if row:
+            rows[key] = row
+    return rows
 
 
 def file_sha256(path):
@@ -39,7 +77,10 @@ def atomic_json(path, value):
     tmp.replace(path)
 
 
-def export_counts(base_path, model_dir, out_dir, holdout_fraction=.25, split_seed=20261121):
+def export_counts(base_path, model_dir, out_dir, holdout_fraction=.25, split_seed=20261121,
+                  estimator='empirical-full-v1', pool_alpha=10.0):
+    if estimator not in ESTIMATORS:
+        raise ValueError(f'unknown estimator {estimator!r}')
     if not 0 < holdout_fraction < 1:
         raise ValueError('holdout_fraction must be between zero and one')
     # SQLite uses the resolved database filename for its WAL sidecar.
@@ -84,17 +125,25 @@ def export_counts(base_path, model_dir, out_dir, holdout_fraction=.25, split_see
             'fit':[order for order,_ in fit], 'heldout':[order for order,_ in heldout],
             'train_counts':train, 'heldout_counts':held}, sort_keys=True).encode()).hexdigest()
         # Bound to the frozen base's reachable key vocabulary; no mutable training prior.
-        supported = {k:c for k,c in train.items() if db.get_average_strategy(k)}
-        common = {'format':'allin-dbr-counts-v1', 'estimator':'empirical-full-v1',
+        if estimator == 'pooled-eb-v1':
+            # Every key the frozen base stores (as the exact-count path keeps any base key).
+            keys = [k for (k,) in db.conn.execute("SELECT key FROM info_sets")]
+            supported = pooled_rows(train, keys, pool_alpha)
+        else:
+            supported = {k:c for k,c in train.items() if db.get_average_strategy(k)}
+        common = {'format':'allin-dbr-counts-v1', 'estimator':estimator,
                   'stamp':stamp, 'base_sha256':base_hash,
                   'base_iterations':db.get_metadata('total_iterations'), 'split_sha256':split_id,
                   'split_seed':split_seed, 'fit_players':len(fit), 'heldout_players':len(heldout)}
+        if estimator == 'pooled-eb-v1':
+            common['pool_alpha'] = pool_alpha
         out = Path(out_dir)
         if any((out/n).exists() for n in ('train.json','heldout/model_population.json','summary.json')):
             raise ValueError('refusing to overwrite an existing DBR split')
         atomic_json(out/'train.json',dict(common,rows=supported))
         atomic_json(out/'heldout/model_population.json',{'stamp':stamp,'counts':held})
-        summary = dict(common,train_keys=len(supported),excluded_keys=len(train)-len(supported),
+        summary = dict(common,train_keys=len(supported),
+                       excluded_keys=len([k for k in train if k not in supported]),
                        heldout_keys=len(held),fit_decisions=sum(sum(c.values()) for c in train.values()),
                        heldout_decisions=sum(sum(c.values()) for c in held.values()))
         atomic_json(out/'summary.json',summary)
@@ -110,8 +159,13 @@ def main():
     ap.add_argument('--out-dir',required=True)
     ap.add_argument('--holdout-fraction',type=float,default=.25)
     ap.add_argument('--split-seed',type=int,default=20261121)
+    ap.add_argument('--estimator',choices=ESTIMATORS,default='empirical-full-v1',
+                    help='pooled-eb-v1 backs off to coarser spots (see pooled_rows)')
+    ap.add_argument('--pool-alpha',type=float,default=10.0,
+                    help='pooled-eb-v1 shrinkage, and the cap on pooled pseudo-observations')
     a=ap.parse_args()
-    summary=export_counts(a.db,a.model_dir,a.out_dir,a.holdout_fraction,a.split_seed)
+    summary=export_counts(a.db,a.model_dir,a.out_dir,a.holdout_fraction,a.split_seed,
+                          a.estimator,a.pool_alpha)
     print(json.dumps(summary,sort_keys=True))
 
 if __name__=='__main__':main()
