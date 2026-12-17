@@ -1578,6 +1578,25 @@ What's left is the tilt's opponent-model lookups. Tests: 207 related pass, plus
 `test_hero_equity_batch_matches_loop`. Not yet re-measured under the Micro cap (step G's
 container p95s ran ~3.5x the full-CPU ones). Prod v2 pays the same equity cost today.
 
+**Lookup caches (2026-12-17).** A Rust port of the tilt's opponent-response lookups was
+weighed and rejected: two estimators to keep in step (fitting uses the Python one) for at
+most ~25 ms a decision. Instead, `opponent_model.py` memoises the blueprint char-dist per
+blueprint object (`bp_chardist_cached`, shared by the tilt and `HumanModel._prior`, which
+had separate copies) and keeps one estimate fn per player with a per-key memo (live last-N
+refits get a fresh fn, so the memo resets with the fit). Values are identical to the
+uncached path (3,501 keys x 4 models, exact). Effect over 60 hands from a cold process:
+estimates -67%, blueprint char-dist reads -79%, but time saved is small because the
+remaining calls are first reads of new keys (cold SQLite pages), the expensive ones:
+
+| v3, full CPU, p50 / p95 | equity fix | + caches |
+|---|---|---|
+| Bot turn (non-river) | 0.065 / 0.18 s | 0.062 / 0.17 s |
+| Next hand | 0.056 / 0.11 s | 0.029 / 0.11 s |
+
+A long-lived worker hits more (gunicorn recycles one every ~500 requests). What's left
+per decision is spread thin: equity table indexing, first-touch blueprint reads, session
+deepcopy, postflop bucketing. No single hot spot remains.
+
 #### Pooled counts for the DBR rebuild (2026-12-16; built ahead of step C, per the rebuild-once rule)
 
 `export_dbr_counts.py --estimator pooled-eb-v1 --pool-alpha 10` replaces exact-spot

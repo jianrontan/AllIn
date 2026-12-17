@@ -95,5 +95,39 @@ def test_human_model():
     assert run()
 
 
+class _CountingDB:
+    """A stand-in blueprint that counts reads (pf_7* keys are untrained)."""
+    def __init__(self):
+        self.reads = 0
+
+    def get_average_strategy(self, key):
+        self.reads += 1
+        return None if key.startswith('pf_7') else {'fold': .3, 'call': .5, 'raise_medium': .2}
+
+
+def test_lookup_memos_match_and_reuse():
+    """The serve-time memos (blueprint char-dist per db, one estimate fn per player) return
+    exactly the uncached values, and a repeat lookup reads nothing new. No artifacts needed."""
+    from src.exploitation import opponent_model as om
+    db = _CountingDB()
+    hm = HumanModel.__new__(HumanModel)
+    hm.db, hm.alpha_player, hm.alpha_pop, hm.min_player_hands = db, 10.0, 160.0, 100
+    hm._cd_fns, hm.players, hm._player_hands = {}, {}, {}
+    hm.pop_levels = om._player_levels({'pf_3_ip_s': {'f': 7, 'c': 3}})
+    fn = hm.chardist_for('unknown-player')
+    assert hm.chardist_for(None) is fn                  # unknown players share the population fn
+    keys = ['pf_3_ip_s', 'pf_5_oop_', 'pf_7_ip_c']
+    first = [fn(k) for k in keys]
+    reads = db.reads
+    assert [fn(k) for k in keys] == first and db.reads == reads
+    empty = {r: {} for r in om._RUNGS}
+    for k, got in zip(keys, first):
+        pop = om.estimate(hm.pop_levels, k, om._bp_chardist(db, k), hm.alpha_pop)
+        assert got == om.estimate(empty, k, pop, hm.alpha_player), k
+        assert om.bp_chardist_cached(db, k) == om._bp_chardist(db, k), k
+    assert om.bp_chardist_cached(None, 'pf_3_ip_s') is None
+
+
 if __name__ == '__main__':
+    test_lookup_memos_match_and_reuse()
     sys.exit(0 if run() else 1)
