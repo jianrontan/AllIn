@@ -70,8 +70,8 @@ BLUEPRINT_MENU_MODE = 'control'
 # The GameSession arguments that bind every session to the served blueprint (menu mode,
 # key format, verified abstraction dir): game_session.session_kwargs. v2 = the defaults.
 BLUEPRINT_SESSION_KW = {'menu_mode': 'control'}
-# True when the served blueprint is v2-keyed on the root abstraction -- the only kind the
-# Hand Explorer's key builder handles until Phase 7 (spr5 keys need the street-start pot).
+# True when the served blueprint is v2-keyed on the root abstraction. Otherwise the Hand
+# Explorer builds keys through a replayed session (spr5/spr5a keys need the earlier betting).
 BLUEPRINT_IS_V2 = True
 try:
     _BLUEPRINT_PATH = make_blueprint_source().local_path()
@@ -544,13 +544,15 @@ def _security_headers(resp):
 # Postflop bucket COUNTS per street, read from the live PostflopV2 centroids
 # (distribution-aware/EMD clusters — integers, no human labels). Derived from the
 # centroid files so the Key Explorer can't drift from the real abstraction
-# (e.g. the old hardcoded 8-bucket 0-7 list). 20 flop / 16 turn / 10 river today.
-# Read ONCE at import — restart the API if the centroids are re-fit to a new K.
+# (e.g. the old hardcoded 8-bucket 0-7 list). Read from the SERVED blueprint's own
+# abstraction (v2: 30/24/10 at the root; v3 D: 30/24/20). Read ONCE at import —
+# restart the API if the centroids are re-fit to a new K.
 from bot.src.abstractions.postflop_features import load_centroids
 from bot.src.abstractions.card_abstractions import (
     NUM_PREFLOP_BUCKETS, NUM_PREFLOP_COARSE)
 _POSTFLOP_BUCKET_COUNTS = {
-    street: len(load_centroids(street)[0]) for street in ('flop', 'turn', 'river')
+    street: len(load_centroids(street, BLUEPRINT_SESSION_KW.get('abstraction_dir'))[0])
+    for street in ('flop', 'turn', 'river')
 }
 _PATTERN_CHARS = {
     'k': 'check', 'c': 'call', 'f': 'fold',
@@ -752,12 +754,6 @@ def strategy_from_hand():
     Hand Explorer: take real cards + a betting line, derive the info-set key,
     and return the blueprint strategy. One round-trip.
     """
-    if not BLUEPRINT_IS_V2:
-        # This builder makes v2 keys with root buckets; a v3 blueprint's flop/turn keys
-        # carry the street-start SPR and may use other buckets, so every lookup would
-        # silently miss. Refuse until the explorer learns v3 keys (Phase 7).
-        return jsonify({"error": "the Hand Explorer does not support the served (v3) "
-                                 "blueprint yet"}), 501
     data = request.get_json(silent=True) or {}
     hole = [c for c in data.get('holeCards', []) if c]
     community_in = [c for c in data.get('communityCards', []) if c]
@@ -826,11 +822,32 @@ def strategy_from_hand():
         _LOG.warning("failed to build lookup session; falling back to static grid",
                      exc_info=True)
         lookup_session = None
+    if not BLUEPRINT_IS_V2 and lookup_session is None:
+        # A v3 key carries the street-start SPR and who bet last on earlier streets,
+        # so it can only be built from the full line (the static v2 fallback would
+        # miss every lookup).
+        earlier = ', '.join(STREET_NAMES[:street_idx])
+        return jsonify({"error": f"this bot's {street} keys depend on the earlier "
+                                 f"betting: enter the complete {earlier} line"}), 400
     pattern, trailing_blend, err = (
         _preflop_pattern(actions, session=lookup_session) if is_preflop
         else _postflop_pattern(actions, session=lookup_session))
     if err:
         return jsonify({"error": err}), 400
+    if not BLUEPRINT_IS_V2:
+        # Build keys exactly as the live bot does: the session's own abstraction,
+        # key format, SPR band and history tags, with the explorer's pattern.
+        if (lookup_session.data['status'] != 'in_hand'
+                or lookup_session.data['street'] != street_idx):
+            return jsonify({"error": f"the betting line ends the {street}; enter the "
+                                     "line up to your decision"}), 400
+        hero_seat = 0 if position == 'ip' else 1
+        card_bucket = lookup_session.cards.get_bucket(hole_e, None)
+        strength_bucket = (lookup_session.cards.get_bucket(hole_e, community_e)
+                           if community_e else None)
+
+        def build_key(pat):
+            return lookup_session.info_set_key(hero_seat, pat)
 
     # Off-grid final bet -> blend the bracketing keys' responses (action
     # translation). Falls through to the plain single-key lookup if neither
@@ -1141,11 +1158,42 @@ def get_abstractions():
         ],
         "streets": ["preflop", "flop", "turn", "river"],
         "patternChars": _PATTERN_CHARS,
-        "keyFormat": {
-            "preflop": "{bucket}_{position}_{pattern}",
-            "postflop": "{startBucket}_{strength}_{position}_{street}_{pattern}",
-        },
+        "keyFormat": _key_format_vocab(),
     })
+
+
+def _key_format_vocab():
+    """The served blueprint's key layout for the Key Explorer: which postflop streets
+    carry the street-start SPR band (`r{spr}`) and how many history tags (`t{tags}`,
+    the last bettor of each earlier street, most recent first). See cfr/keys.py."""
+    from bot.src.cfr.keys import SPR_STREETS, STREET_NAMES
+    name = BLUEPRINT_SESSION_KW.get('key_format', 'v2')
+    spr_streets = {'v2': [], 'spr5': [STREET_NAMES[i] for i in SPR_STREETS],
+                   'spr5a': ['flop', 'turn', 'river']}[name]
+    tag_counts = {'flop': 1, 'turn': 2} if name == 'spr5a' else {}
+    postflop = ("{startBucket}_{strength}_{position}_{street}"
+                + ("_r{spr}" if spr_streets else "")
+                + ("_t{tags}" if tag_counts else "") + "_{pattern}")
+    return {
+        "name": name,
+        "preflop": "{bucket}_{position}_{pattern}",
+        "postflop": postflop,
+        "sprStreets": spr_streets,
+        # SPR at the start of the street: (stack behind) / pot. Bands match keys.SPR_EDGES.
+        "sprBuckets": [
+            {"value": 0, "label": "under 2 (jam zone)"},
+            {"value": 1, "label": "2 to 5 (4-bet pot)"},
+            {"value": 2, "label": "5 to 12 (3-bet pot)"},
+            {"value": 3, "label": "12 to 40 (single-raised pot)"},
+            {"value": 4, "label": "over 40 (limped pot)"},
+        ] if spr_streets else [],
+        "tagCounts": tag_counts,
+        "tags": [
+            {"value": "n", "label": "nobody bet"},
+            {"value": "i", "label": "in position (button/SB)"},
+            {"value": "o", "label": "out of position (BB)"},
+        ] if tag_counts else [],
+    }
 
 
 # =============================================================================

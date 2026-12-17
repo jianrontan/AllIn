@@ -215,8 +215,9 @@ function HandExplorer() {
     return (
         <div>
             <p className="text-neutral-400 text-sm mb-6">
-                Enter your hand and the betting so far on the current street. The bot
-                only ever sees the <i>bucket</i> your hand falls into.
+                Enter your hand, the betting on earlier streets, and the betting so far
+                on the current street. The bot only ever sees the <i>bucket</i> your hand
+                falls into.
             </p>
 
             {/* Hole cards */}
@@ -314,9 +315,33 @@ function HandExplorer() {
                         actions={actions} setActions={setActions} />
                 </div>
             ) : (
-                <StreetBetting label="Betting line this street"
-                    isPreflop={street === 'preflop'}
-                    actions={actions} setActions={setActions} />
+                <div>
+                    {/* Earlier streets: the bot's postflop keys carry the street-start
+                        pot size and who bet last on earlier streets, so a flop/turn/
+                        river lookup needs the betting that led here. */}
+                    {street !== 'preflop' && (
+                        <>
+                            <div className="mb-3 text-xs uppercase tracking-wider text-neutral-500">
+                                Earlier streets - set the pot size and who bet last
+                            </div>
+                            <StreetBetting label="Preflop" isPreflop
+                                hint="In action order - small blind acts first preflop."
+                                actions={history.preflop} setActions={setHistoryStreet('preflop')} />
+                            {(street === 'turn' || street === 'river') && (
+                                <StreetBetting label="Flop"
+                                    hint="Big blind (out of position) acts first postflop."
+                                    actions={history.flop} setActions={setHistoryStreet('flop')} />
+                            )}
+                            {street === 'river' && (
+                                <StreetBetting label="Turn"
+                                    actions={history.turn} setActions={setHistoryStreet('turn')} />
+                            )}
+                        </>
+                    )}
+                    <StreetBetting label="Betting line this street"
+                        isPreflop={street === 'preflop'}
+                        actions={actions} setActions={setActions} />
+                </div>
             )}
 
             <button onClick={lookup} disabled={loading || solveBlocked}
