@@ -2683,3 +2683,29 @@ for shipping: the full stack still beats D alone out-of-sample.
   significantly losing (95% upper bound < 0). (3) Report both against step F
   (+119 ± 34, +96 ± 27); a gap beyond ~2 combined SE gets investigated before deploy.
   AIVAT where it lowers the variance, else raw, as in step F.
+
+**Results (2026-12-17, 20:50; all 20 jobs clean, 40k hands vs the held-out model).**
+mbb/hand, bot's perspective, paired increments (AIVAT with the corrected c2 + c3; ±1 SE).
+
+| Increment | Corrected check | Step F (old policy) | Gap / combined SE |
+|---|---|---|---|
+| +river solver (A1 − A0) | −40 ± 31 (755 hands changed) | +22 ± 25 | 1.6 |
+| Human layers (A4 − A1) | **+61 ± 33** (4,903 changed) | +96 ± 27 | 0.8 |
+| Full stack (A4 − A0) | +21 ± 41 (5,387 changed) | +119 ± 34 | 1.8 |
+
+- **Rule 1: pass.** No errors, solver fallbacks or zero-reach spots. 3,403 river solves in
+  A1 and 3,226 in A4; strict `auto` clamped 14 and 1 of them, the rest exploited.
+- **Rule 2: pass.** Neither the full stack nor the human layers is significantly losing
+  (95% upper bounds +101 and +126). The human layers sit just short of significance on
+  their own (95% lower bound −3).
+- **Rule 3: no gap reaches 2 combined SE**, so nothing triggers an investigation. But the
+  river solver's estimate flipped sign: −40 ± 31 here vs +22 ± 25 in step F. Weighting the
+  two runs by their variance (indicative only, the policies differ) gives river ≈ −2 ± 20,
+  human layers ≈ +82 ± 21, full stack ≈ +79 ± 26.
+- Reading: the human layers (essentially the tilt) carry the gain, as in step F. Against a
+  model opponent the river solver is roughly break-even; its June live value came from real
+  humans, and this tracker-on-blueprint arm (A1) solves against a GTO-ish belief while the
+  opponent plays the human model. Live A/B stays the EV oracle.
+
+**Verdict:** the corrected stack passes. Ship v3 as the full stack. Watch the river solver
+in the live data; if it stays flat or negative there, an A/B with it off is cheap.
