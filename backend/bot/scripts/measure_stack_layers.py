@@ -27,9 +27,12 @@ pooled across jobs. Run from backend/bot/:
         --opp-model-dir heldout/ --jam-read jam_read_fit.json --hands 2000 --seed 1601 --out x.json
 """
 import argparse
+import hashlib
 import json
+import math
 import random
 import os
+from pathlib import Path
 import sys
 import time
 
@@ -46,38 +49,26 @@ from src.exploitation.opponent_model import HumanModel                 # noqa: E
 from src.exploitation.jam_read import JamRead                          # noqa: E402
 from src.evaluation.aivat import AIVATEstimator                        # noqa: E402
 from measure_exploit import _play_arm                                  # noqa: E402
-from h2h_eval import HUMAN_JAM_RATE                                    # noqa: E402
+from src.cfr.poker_game import PokerGame                               # noqa: E402
+from src.abstractions.sizing import game_kwargs                        # noqa: E402
+from src.evaluation.model_policy import HUMAN_JAM_RATE, cap_voluntary_jam  # noqa: E402
 
 ARMS = ('A0', 'A1', 'A2', 'A3', 'A4')
-_STREETS = {'flop': 1, 'turn': 2, 'river': 3}
 
 
-def _street(key):
-    for tok in key.split('_'):
-        if tok in _STREETS:
-            return _STREETS[tok]
-    return 0
-
-
-def capped_opp_fn(fn):
-    """The model's policy with the voluntary shove capped at the human shove rate."""
-    def opp(key, legal):
-        p = np.asarray(fn(key, legal), dtype=float)
-        if 'allin' not in legal or len(p) != len(legal):
-            return p
-        sized = any(a.startswith(('bet_', 'raise_')) for a in legal)
-        i = legal.index('allin')
-        cap = HUMAN_JAM_RATE[_street(key)]
-        if sized and p[i] > cap:
-            rest = p.sum() - p[i]
-            if rest > 1e-12:
-                p = p * ((1.0 - cap) / rest)
-                p[i] = cap
-        return p
+def capped_opp_fn(fn, menu_mode):
+    """State-aware model policy, preserving jams in the trained cap/stack menu."""
+    trained_game = PokerGame(**game_kwargs(menu_mode))
+    def opp(session, key, legal):
+        d = session.data
+        trained = trained_game.get_legal_actions(
+            d['street'], d['history'], d['starting_pot'], session.current_player(),
+            d['p0_stack'], d['p1_stack'], d['p0_invested'], d['p1_invested'])
+        return cap_voluntary_jam(fn(key, legal), legal, trained, d['street'])
     return opp
 
 
-def main():
+def build_parser():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('--db', required=True)
     ap.add_argument('--bot-model-dir', required=True, help="the bot's human model (population layer)")
@@ -91,20 +82,97 @@ def main():
     ap.add_argument('--alpha', type=float, default=10.0)
     ap.add_argument('--alpha-pop', type=float, default=160.0)
     ap.add_argument('--delta', type=float, default=0.05)
+    ap.add_argument('--river-iters', type=int, default=275)
+    ap.add_argument('--river-check-every', type=int, default=40)
+    ap.add_argument('--river-time-budget', type=float, default=24.0)
+    ap.add_argument('--untimed-river', action='store_true',
+                    help='EXPERIMENTAL: ignore the serving deadline for deterministic iteration-capped runs')
+    ap.add_argument('--river-backend', choices=['python', 'rust'],
+                    default=os.environ.get('ALLIN_RIVER_BACKEND', 'python'))
+    ap.add_argument('--river-algorithm', choices=['cfrplus', 'dcfr'],
+                    default=os.environ.get('ALLIN_RIVER_ALGORITHM', 'cfrplus'))
+    ap.add_argument('--river-menu', choices=['A', 'F', 'F_EXTENDED'],
+                    default=os.environ.get('ALLIN_RIVER_MENU', 'A'))
     ap.add_argument('--out', required=True)
+    return ap
+
+
+def _file_digest(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _bundle_digest(paths, root):
+    """One bundle digest; no human identifiers need to appear in result metadata."""
+    h = hashlib.sha256()
+    for path in sorted(paths):
+        h.update(str(path.relative_to(root)).encode())
+        h.update(_file_digest(path).encode())
+    return h.hexdigest()
+
+
+def input_fingerprints(args):
+    root = Path(__file__).resolve().parents[1]
+    base = Path(args.db).resolve(strict=True)
+    wal = Path(str(base) + '-wal')
+    if wal.exists() and wal.stat().st_size:
+        raise ValueError('evaluation requires a quiescent blueprint without a nonempty WAL')
+    def models(directory):
+        p = Path(directory).resolve(strict=True)
+        if not (p / 'model_population.json').is_file():
+            raise ValueError('evaluation model directory requires model_population.json')
+        return _bundle_digest(p.glob('model_*.json'), p)
+    sources = list((root / 'src').rglob('*.py')) + list((root / 'scripts').glob('*.py'))
+    return {'blueprint_sha256': _file_digest(base),
+            'bot_model_bundle_sha256': models(args.bot_model_dir),
+            'opponent_model_bundle_sha256': models(args.opp_model_dir) if args.opp == 'model' else None,
+            'jam_read_sha256': _file_digest(args.jam_read),
+            'python_sources_sha256': _bundle_digest(sources, root)}
+
+
+def solver_provenance(args, bot):
+    return {'max_iters': bot.max_iters, 'check_every': bot.check_every,
+            'time_budget_seconds': None if args.untimed_river else bot.time_budget,
+            'untimed_experiment': args.untimed_river,
+            'backend': bot.river_backend, 'algorithm': args.river_algorithm,
+            'menu': bot.river_menu, 'bets': list(bot.menu), 'raises': list(bot.raise_menu),
+            'max_aggressions': bot.max_aggressions, 'safe_gadget': bot.safe_gadget,
+            'gadget_anchor': bot.gadget_anchor, 'purify_threshold': bot.purify_threshold,
+            'guard_confidence': bot.guard_confidence}
+
+
+def main():
+    ap = build_parser()
     args = ap.parse_args()
+    if args.river_iters <= 0 or args.river_check_every <= 0:
+        ap.error('river iteration and check counts must be positive')
+    if not math.isfinite(args.river_time_budget) or args.river_time_budget <= 0:
+        ap.error('river time budget must be positive and finite; use --untimed-river explicitly')
+    if args.river_algorithm == 'dcfr' and args.river_backend != 'rust':
+        ap.error('dcfr requires --river-backend rust')
     arms = [a for a in args.arms.split(',') if a]
     if any(a not in ARMS for a in arms):
         ap.error(f'arms must be from {ARMS}')
     if args.opp == 'model' and not args.opp_model_dir:
         ap.error('--opp model needs --opp-model-dir')
 
+    fingerprints = input_fingerprints(args)
+    os.environ['ALLIN_RIVER_BACKEND'] = args.river_backend
+    os.environ['ALLIN_RIVER_ALGORITHM'] = args.river_algorithm
     rawdb = BlueprintDB(args.db, read_only=True)
+    blueprint_config = {key: rawdb.get_metadata(key) for key in (
+        'total_iterations', 'key_format', 'menu_mode', 'abstraction', 'abstraction_id')}
     fb = FrozenBlueprint(rawdb)
     skw = session_kwargs(rawdb)
-    bot = RiverSubgameSolver(rawdb, max_iters=200, check_every=40, time_budget=5.0,
-                             safe_gadget=True, gadget_anchor='auto', purify_threshold=0.01)
-    bot.time_budget = float('inf')       # deterministic per hand: iteration-capped, not timed
+    bot = RiverSubgameSolver(rawdb, max_iters=args.river_iters,
+                             check_every=args.river_check_every,
+                             time_budget=float('inf') if args.untimed_river else args.river_time_budget,
+                             river_menu=args.river_menu, safe_gadget=True,
+                             gadget_anchor='auto', purify_threshold=0.01)
+    river_config = solver_provenance(args, bot)
     blueprint_fn = BlueprintStrategy(fb).range_model_fn()
     bot_hm = HumanModel(args.bot_model_dir, rawdb, alpha_player=args.alpha, alpha_pop=args.alpha_pop)
     read_fn = bot_hm.strategy_fn_for(None)                     # population: a new player
@@ -112,7 +180,7 @@ def main():
     jam_read = JamRead.load(args.jam_read, rawdb)
     if args.opp == 'model':
         opp_hm = HumanModel(args.opp_model_dir, rawdb, alpha_player=args.alpha, alpha_pop=args.alpha_pop)
-        opp_fn = capped_opp_fn(opp_hm.strategy_fn_for(None))
+        opp_fn = capped_opp_fn(opp_hm.strategy_fn_for(None), skw['menu_mode'])
     else:
         opp_fn = blueprint_fn
     solver_inputs = bot._solver_inputs
@@ -136,7 +204,8 @@ def main():
             tracker, ex = configure(arm)
             before = dict(bot.stats)
             c, rec = _play_arm(seed_h, human_seat, bot, tracker, opp_fn, skw, args.max_steps,
-                               exploit=ex, hero_fn=blueprint_fn)
+                               exploit=ex, hero_fn=blueprint_fn,
+                               opp_with_state=args.opp == 'model')
             chips[arm].append(c)
             # Same Monte Carlo draws in every arm, so identical hands get identical variates.
             estimator.lbr.rng.seed(seed_h)
@@ -151,7 +220,15 @@ def main():
             el = time.time() - t0
             print(f'{h + 1}/{args.hands} hands  {el:.0f}s  ({el / (h + 1):.2f} s/hand)', flush=True)
     rawdb.close()
-    out = {'db': os.path.abspath(args.db), 'opp': args.opp,
+    if input_fingerprints(args) != fingerprints:
+        raise ValueError('evaluation inputs/source changed during the run; results not published')
+    out = {'format_version': 2, 'inputs': fingerprints, 'river': river_config,
+           'blueprint_config': blueprint_config,
+           'river_control_variate': 'pre-river-removal-v1',
+           'opponent_jam_cap': {'rule': 'outside-trained-legal-menu-v1',
+                                'rates': HUMAN_JAM_RATE,
+                                'calibration': 'legacy aggregate; not a held-out calibration'} if args.opp == 'model' else None,
+           'db': os.path.abspath(args.db), 'opp': args.opp,
            'opp_model_dir': args.opp_model_dir and os.path.abspath(args.opp_model_dir),
            'bot_model_dir': os.path.abspath(args.bot_model_dir),
            'jam_read': os.path.abspath(args.jam_read), 'hands': args.hands, 'seed': args.seed,

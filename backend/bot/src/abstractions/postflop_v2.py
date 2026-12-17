@@ -92,8 +92,10 @@ class PostflopV2:
     # ~90M, so over a long run dealt hands rarely repeat and an uncapped cache
     # would grow without bound. Cleared wholesale on overflow. (The expensive
     # per-board equity pass is cached separately and shared -- see
-    # _RIVER_BOARD_CACHE above -- so a bucket-cache miss is now cheap.)
-    _RIVER_CACHE_CAP = 500_000
+    # _RIVER_BOARD_CACHE above -- so a bucket-cache miss is now cheap.) The 500k
+    # default (~100 MB) suits training; the serving image sets
+    # ALLIN_RIVER_BUCKET_ENTRIES lower (a long-lived 1 GB worker reaches the cap).
+    _RIVER_CACHE_CAP = int(os.environ.get('ALLIN_RIVER_BUCKET_ENTRIES', 500_000))
 
     def __init__(self, seed=0, lazy_runouts=120, lazy_opp=150, abstraction_dir=None):
         # abstraction_dir: the directory of centroids + baked tables (None = the

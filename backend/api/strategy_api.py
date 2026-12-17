@@ -358,7 +358,32 @@ def _note_hand_for_recent(player_id):
 # SessionStore: chosen by ALLIN_SESSION_STORE (default 'memory'). Set it to
 # 'dynamodb' for a multi-worker / multi-box deploy so games are shared and
 # survive restarts (see session_store.py / make_session_store).
-SESSIONS = make_session_store()
+# A release/policy namespace also protects rollback to old code which has no
+# compatibility check: that code cannot find these rows under a bare session id.
+# The namespace is the blueprint's content hash plus the settings that change play,
+# NOT the build commit: a deploy that changes neither keeps in-progress hands. A
+# code change that alters how a saved hand is replayed must bump
+# policy_sessions.SESSION_SCHEMA instead.
+from bot.src.game.policy_sessions import PolicySessionStore, policy_id
+_POLICY_ENV = ('ALLIN_RELEASE_MANIFEST_SHA256', 'ALLIN_BOT_VERSION',
+               'ALLIN_EXPLOIT', 'ALLIN_EXPLOIT_DELTA', 'ALLIN_EXPLOIT_ALPHA',
+               'ALLIN_EXPLOIT_ALPHA_POP', 'ALLIN_EXPLOIT_RECENT_N',
+               'ALLIN_EXPLOIT_RECENT_REFRESH', 'ALLIN_EXPLOIT_RECENT_ALPHA',
+               'ALLIN_EXPLOIT_RECENT_MIN', 'ALLIN_DEEP_JAM_ROUTING',
+               'ALLIN_DEEP_JAM_WEIGHT', 'ALLIN_JAM_FRAC_POSTFLOP',
+               'ALLIN_JAM_READ', 'ALLIN_OPPONENT_MODEL_DIR', 'ALLIN_AB_ARM',
+               'ALLIN_RIVER_BACKEND', 'ALLIN_RIVER_ALGORITHM', 'ALLIN_RIVER_MENU',
+               'ALLIN_GADGET_ANCHOR', 'ALLIN_SUBMINIMUM_ANCHOR', 'ALLIN_GUARD_CONFIDENCE')
+try:
+    _SESSION_POLICY_ID = policy_id(
+        _BLUEPRINT_PATH if _BLUEPRINT_LOAD_ERROR is None else None,
+        {key: os.environ.get(key) for key in _POLICY_ENV})
+except OSError as exc:
+    _BLUEPRINT_LOAD_ERROR = f'{type(exc).__name__}: {exc}'
+    _BLUEPRINT_LOAD_ERROR_PUBLIC = 'blueprint identity could not be verified; see server logs'
+    _LOG.error('blueprint identity failed: %s', _BLUEPRINT_LOAD_ERROR)
+    _SESSION_POLICY_ID = policy_id(None, {'degraded': True})
+SESSIONS = PolicySessionStore(make_session_store(), _SESSION_POLICY_ID)
 # Leaderboard datastores (the +EV counter + per-player rows). Same backend switch
 # as sessions (ALLIN_STORE_BACKEND: memory default, dynamodb in prod).
 PLAYERS = make_player_store()
@@ -593,6 +618,28 @@ from bot.src.abstractions.sizing import SIZE_CHAR as _SIZE_CHAR
 _SB_CHIPS, _BB_CHIPS = 1, 2
 
 
+def _replayed_pattern(actions, session):
+    """Use the live engine's normalized pattern and final off-grid response.
+
+    Applying the action can normalize it to all-in or the trained preflop cap
+    jam. Re-translating its requested size separately would produce a different
+    key. Keep the completed street's pattern even if the last action closes it;
+    the caller decides whether that is a queryable decision.
+    """
+    street = session.data['street']
+    for idx, a in enumerate(actions):
+        if a.get('action') not in ('check', 'call', 'fold', 'allin', 'bet', 'raise'):
+            continue
+        try:
+            session.apply_action(_engine_action_for_replay(a, session))
+        except (GameError, ValueError, TypeError) as e:
+            return None, None, f"could not replay action {idx + 1}: {e}"
+    pattern = session.data['street_patterns'][street]
+    pending = (session.data.get('pending_translation')
+               if session.data['street'] == street else None)
+    return pattern, pending['weights'] if pending else None, None
+
+
 def _postflop_pattern(actions, session=None):
     """Pattern + trailing off-grid blend for a postflop betting line. A bet/raise
     may carry a `fraction` (pot fraction); it's translated onto the postflop grid
@@ -604,6 +651,8 @@ def _postflop_pattern(actions, session=None):
     stack. Each action is then APPLIED to the session so the next iteration
     sees the live pot/stack state. Without a session the static _POSTFLOP_GRID
     is used (correct only for 100-BB-deep current-street-fresh assumptions)."""
+    if session is not None:
+        return _replayed_pattern(actions, session)
     pattern, trailing_blend, last = '', None, len(actions) - 1
     for idx, a in enumerate(actions):
         act = a.get('action')
@@ -623,8 +672,7 @@ def _postflop_pattern(actions, session=None):
                     return None, None, "bet fraction must be a number"
                 if not math.isfinite(frac) or frac <= 0:
                     return None, None, "bet fraction must be a positive, finite number"
-                grid = (session._node_grid(session.legal_actions(), include_allin=False)
-                        if session is not None else _POSTFLOP_GRID)
+                grid = _POSTFLOP_GRID
                 tb = translation.translate_bet(frac, grid)
                 char = translation.nearest_char(frac, grid)
                 if len(tb) > 1:
@@ -636,12 +684,6 @@ def _postflop_pattern(actions, session=None):
         pattern += char
         if idx == last:
             trailing_blend = blend
-        # Walk the session forward so the next action's node grid is correct.
-        if session is not None and act in ('check', 'call', 'fold', 'allin', 'bet', 'raise'):
-            try:
-                session.apply_action(_engine_action_for_replay(a, session))
-            except (GameError, ValueError, TypeError) as e:
-                return None, None, f"could not replay action {idx + 1}: {e}"
     return pattern, trailing_blend, None
 
 
@@ -669,39 +711,28 @@ def _preflop_pattern(actions, session=None):
         what the live bot does, so the explorer matches the bot in deep/short
         spots where a size on the static grid would be illegal at the node.
     Returns (pattern, trailing_blend, err)."""
+    if session is not None:
+        return _replayed_pattern(actions, session)
     pattern, trailing_blend, last = '', None, len(actions) - 1
-    # Standalone (no session) bookkeeping. Unused when session is given.
+    # Standalone bookkeeping for legacy lookups without a complete history.
     committed = [float(_SB_CHIPS), float(_BB_CHIPS)]
     actor, num_aggr = 0, 0
     for idx, a in enumerate(actions):
         act = a.get('action')
-        if session is not None:
-            # Session is authoritative: read state from it instead of the
-            # standalone bookkeeping. (Both kept in sync for the session=None
-            # fall-through inside the bet/raise branch.)
-            legal = session.legal_actions()
-            actor = session.current_player()
-            other = 1 - actor
-            committed_actor = session.data['p0_invested' if actor == 0 else 'p1_invested']
-            to_call = session._action_cost('call') if 'call' in legal else 0.0
-            pot = session._current_pot()
-        else:
-            other = 1 - actor
-            to_call = max(0.0, committed[other] - committed[actor])
-            pot = committed[0] + committed[1]
-            committed_actor = committed[actor]
+        other = 1 - actor
+        to_call = max(0.0, committed[other] - committed[actor])
+        pot = committed[0] + committed[1]
+        committed_actor = committed[actor]
         char, blend = None, None
         if act == 'check':
             char = 'k'
         elif act == 'call':
             char = 'c'
-            if session is None:
-                committed[actor] = committed[other]
+            committed[actor] = committed[other]
         elif act == 'allin':
             char = 'a'
-            if session is None:
-                committed[actor] = float(STARTING_STACK)
-                num_aggr += 1
+            committed[actor] = float(STARTING_STACK)
+            num_aggr += 1
         elif act in ('bet', 'raise'):
             bb = a.get('bb')
             if bb is not None:
@@ -711,8 +742,7 @@ def _preflop_pattern(actions, session=None):
                     return None, None, "raise-to (bb) must be a number"
                 if not math.isfinite(total) or total <= committed_actor:
                     return None, None, "raise-to must exceed the current bet"
-            elif (session is None and num_aggr == 0) or \
-                 (session is not None and not (to_call > 0)):
+            elif num_aggr == 0:
                 # First-in open: BB ladder.
                 total = preflop_open_chips().get(
                     a.get('size', 'medium'), preflop_open_chips()['medium'])
@@ -720,31 +750,20 @@ def _preflop_pattern(actions, session=None):
                 # 3-bet / 4-bet+: pot-relative.
                 mult = PREFLOP_RAISE_MULT.get(a.get('size', 'medium'), 1.0)
                 total = committed_actor + to_call + mult * (pot + to_call)
-            if session is not None:
-                grid = session._node_grid(legal, include_allin=False)
-            else:
-                grid = _preflop_grid(num_aggr, committed_actor, to_call, pot)
+            grid = _preflop_grid(num_aggr, committed_actor, to_call, pot)
             eff = translation.eff_fraction(total - committed_actor, to_call, pot)
             tb = translation.translate_bet(eff, grid)
             char = translation.nearest_char(eff, grid)
             if len(tb) > 1:
                 blend = tb
-            if session is None:
-                committed[actor] = total
-                num_aggr += 1
+            committed[actor] = total
+            num_aggr += 1
         if char is None:
             continue
         pattern += char
         if idx == last:
             trailing_blend = blend
-        # Apply the action so the next iteration's grid + state is correct.
-        if session is not None and act in ('check', 'call', 'fold', 'allin', 'bet', 'raise'):
-            try:
-                session.apply_action(_engine_action_for_replay(a, session))
-            except (GameError, ValueError, TypeError) as e:
-                return None, None, f"could not replay action {idx + 1}: {e}"
-        else:
-            actor = other
+        actor = other
     return pattern, trailing_blend, None
 
 
@@ -783,24 +802,12 @@ def strategy_from_hand():
     if len(set(all_cards)) != len(all_cards):
         return jsonify({"error": "duplicate cards in hand"}), 400
 
-    from bot.src.bot.game_adapter import GameAdapter
     from bot.src.cfr.keys import make_info_set_key, STREET_NAMES, street_from_board_count
-    adapter = GameAdapter()
 
     # community length was validated to 0/3/4/5 above, so this never raises.
     street_idx = street_from_board_count(len(community_e))
     street = STREET_NAMES[street_idx]
     is_preflop = (street_idx == 0)
-
-    card_bucket = adapter.card_abstractions.get_bucket(hole_e, None)
-    strength_bucket = (adapter.card_abstractions.get_bucket(hole_e, community_e)
-                       if community_e else None)
-
-    def build_key(pat):
-        return (make_info_set_key(0, position, card_bucket, None, pat)
-                if is_preflop else
-                make_info_set_key(street_idx, position, card_bucket,
-                                  strength_bucket, pat))
 
     # Build the current-street betting pattern + any trailing off-grid blend.
     # Preflop sizes are absolute (BB ladder / pot-relative 3-bets) so a custom
@@ -842,12 +849,32 @@ def strategy_from_hand():
             return jsonify({"error": f"the betting line ends the {street}; enter the "
                                      "line up to your decision"}), 400
         hero_seat = 0 if position == 'ip' else 1
+        if lookup_session.current_player() != hero_seat:
+            # e.g. "in position" + "open to 2 BB": the open was yours, so the next
+            # decision is the opponent's. Say so instead of "not in the blueprint".
+            return jsonify({"error": "after this line it is the other player's turn; "
+                                     "switch position or add their action"}), 400
         card_bucket = lookup_session.cards.get_bucket(hole_e, None)
         strength_bucket = (lookup_session.cards.get_bucket(hole_e, community_e)
                            if community_e else None)
 
         def build_key(pat):
             return lookup_session.info_set_key(hero_seat, pat)
+    else:
+        # The legacy static-grid path uses root buckets. Never instantiate its
+        # adapter for v3: that would load a second, unused baked turn table on
+        # every request before the served abstraction recomputes the answer.
+        from bot.src.bot.game_adapter import GameAdapter
+        adapter = GameAdapter()
+        card_bucket = adapter.card_abstractions.get_bucket(hole_e, None)
+        strength_bucket = (adapter.card_abstractions.get_bucket(hole_e, community_e)
+                           if community_e else None)
+
+        def build_key(pat):
+            return (make_info_set_key(0, position, card_bucket, None, pat)
+                    if is_preflop else
+                    make_info_set_key(street_idx, position, card_bucket,
+                                      strength_bucket, pat))
 
     # Off-grid final bet -> blend the bracketing keys' responses (action
     # translation). Falls through to the plain single-key lookup if neither
@@ -856,8 +883,10 @@ def strategy_from_hand():
         base = pattern[:-1]
         combined, total_w, brackets = {}, 0.0, []
         for char, w in trailing_blend:
-            k = build_key(base + char)
-            rec = BLUEPRINT_DB.get_record(k)
+            # The optional sub-minimum anchor is the live call-only zero-size
+            # response, not a character that can be appended to a key.
+            k = build_key(base + char) if char is not None else None
+            rec = BLUEPRINT_DB.get_record(k) if k is not None else {'strategy': {'call': 1.0}}
             brackets.append({"key": k, "char": char,
                              "weight": round(w, 4), "found": rec is not None})
             if rec:
@@ -1506,6 +1535,8 @@ def game_new():
     if _rate_limited('game_new', _client_ip(), limit=20, window_seconds=60):
         return jsonify({"error": "too many new games — slow down"}), 429
     data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({'error': 'JSON object required'}), 400
     # ALLIN_DEV_FORCE_PLAYER (dev only) forces every new session to a chosen playerId, so you can play
     # AS a profiled player (e.g. 'ron') and watch the bot exploit their model. Ignored in prod (unset).
     raw_pid = os.environ.get('ALLIN_DEV_FORCE_PLAYER') or data.get('playerId')
@@ -1541,7 +1572,7 @@ def game_new():
         _run_bot(session)                    # bot may act first (when it is SB)
         _record_hand_end(session, pre_status, pre_net)   # rare: bot folds hand 1 outright
         _persist(session)
-        view = _redact_view(session.public_view())
+        view = _redact_view(session.public_view(debug=_DEBUG_OVERLAY))
     view['playerId'] = player_id
     return jsonify(view)
 
@@ -1550,12 +1581,14 @@ def game_new():
 def game_state():
     """Current redacted state. The frontend reads bot moves from here."""
     session_id = request.args.get('id')
+    if not isinstance(session_id, str) or not session_id.strip():
+        return jsonify({'error': 'session id required'}), 400
     player_id = request.args.get('playerId')
     with SESSIONS.lock(session_id):          # serialize with any in-flight writer
         session, err = _load_session(session_id, player_id)
         if err:
             return err
-        return jsonify(_redact_view(session.public_view()))
+        return jsonify(_redact_view(session.public_view(debug=_DEBUG_OVERLAY)))
 
 
 @app.route('/api/game/action', methods=['POST'])
@@ -1563,7 +1596,11 @@ def game_action():
     """Apply the human's action only. The bot responds in a separate
     /api/game/bot-action call so the client can reveal the new card first."""
     data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({'error': 'JSON object required'}), 400
     session_id = data.get('id')
+    if not isinstance(session_id, str) or not session_id.strip():
+        return jsonify({'error': 'session id required'}), 400
     player_id = data.get('playerId')
     # One lock per session for the whole load-modify-put: concurrent requests for
     # the same session (double-click, retry, or a /bot-action racing this) can't
@@ -1601,7 +1638,7 @@ def game_action():
 
         _record_hand_end(session, pre_status, pre_net)
         _persist(session)
-        return jsonify(_redact_view(session.public_view()))
+        return jsonify(_redact_view(session.public_view(debug=_DEBUG_OVERLAY)))
 
 
 @app.route('/api/game/bot-action', methods=['POST'])
@@ -1614,7 +1651,11 @@ def game_bot_action():
     if _rate_limited('bot_action', _client_ip(), limit=120, window_seconds=60):
         return jsonify({"error": "too many requests — slow down"}), 429
     data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({'error': 'JSON object required'}), 400
     session_id = data.get('id')
+    if not isinstance(session_id, str) or not session_id.strip():
+        return jsonify({'error': 'session id required'}), 400
     player_id = data.get('playerId')
     with SESSIONS.lock(session_id):
         session, err = _load_session(session_id, player_id)
@@ -1630,14 +1671,18 @@ def game_bot_action():
             return jsonify({"error": str(e)}), 400
         _record_hand_end(session, pre_status, pre_net)
         _persist(session)
-        return jsonify(_redact_view(session.public_view()))
+        return jsonify(_redact_view(session.public_view(debug=_DEBUG_OVERLAY)))
 
 
 @app.route('/api/game/next-hand', methods=['POST'])
 def game_next_hand():
     """Deal the next hand in an existing session."""
     data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({'error': 'JSON object required'}), 400
     session_id = data.get('id')
+    if not isinstance(session_id, str) or not session_id.strip():
+        return jsonify({'error': 'session id required'}), 400
     player_id = data.get('playerId')
     with SESSIONS.lock(session_id):
         session, err = _load_session(session_id, player_id)
@@ -1657,7 +1702,7 @@ def game_next_hand():
             return jsonify({"error": str(e)}), 400
         _record_hand_end(session, pre_status, pre_net)
         _persist(session)
-        return jsonify(_redact_view(session.public_view()))
+        return jsonify(_redact_view(session.public_view(debug=_DEBUG_OVERLAY)))
 
 
 # =============================================================================
@@ -2206,9 +2251,10 @@ def _health_payload():
             "status": "degraded",
             "error": _BLUEPRINT_LOAD_ERROR_PUBLIC,
             "blueprint": None,
-            "sessionStore": type(SESSIONS).__name__,
+            "sessionStore": type(getattr(SESSIONS, "store", SESSIONS)).__name__,
             "commit": os.environ.get('ALLIN_GIT_SHA'),
         }
+    from bot.src.exploitation.opponent_model import lookup_cache_status
     stores_ok = _stores_ok()
     return {
         "status": "ok" if stores_ok else "degraded",
@@ -2217,8 +2263,16 @@ def _health_payload():
         "blueprint": _BLUEPRINT_PATH.name,
         "iterations": BLUEPRINT_DB.get_metadata('total_iterations', 0),
         "dbrPolicy": BLUEPRINT_DB.policy_provenance(),
+        "botVersion": _BOT_VERSION_LABEL,
+        "keyFormat": BLUEPRINT_SESSION_KW.get('key_format', 'v2'),
+        "menuMode": BLUEPRINT_MENU_MODE,
+        "abstraction": BLUEPRINT_DB.get_metadata('abstraction') or 'root',
+        "abstractionId": BLUEPRINT_DB.get_metadata('abstraction_id'),
+        "policyId": _SESSION_POLICY_ID,
+        "sessionNamespace": 'policy1',
+        "lookupCache": lookup_cache_status(),
         "postflopTables": _postflop_table_status(),
-        "sessionStore": type(SESSIONS).__name__,
+        "sessionStore": type(getattr(SESSIONS, "store", SESSIONS)).__name__,
         "storesOk": stores_ok,
         "debugOverlay": _DEBUG_OVERLAY,
         # River safe-gadget policy + purification threshold actually in force on the served

@@ -1,0 +1,128 @@
+"""Tiny serving-bundle fixtures exercise source preservation and release rejection."""
+from contextlib import closing
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sqlite3
+
+import numpy as np
+import pytest
+
+BOT=Path(__file__).resolve().parents[1]
+spec=importlib.util.spec_from_file_location('prepare_v3_release',BOT/'scripts/prepare_v3_release.py')
+release=importlib.util.module_from_spec(spec);spec.loader.exec_module(release)
+spec=importlib.util.spec_from_file_location('check_v3_health',BOT/'scripts/check_v3_health.py')
+health=importlib.util.module_from_spec(spec);spec.loader.exec_module(health)
+
+
+@pytest.fixture
+def inputs(tmp_path,monkeypatch):
+    from src.abstractions.abstraction_set import abstraction_id
+    from src.abstractions.postflop_features import centroid_hash
+    adir=tmp_path/'cards';adir.mkdir()
+    (adir/'abstraction.json').write_text('{"flop_runouts":0}')
+    for street,k in [('flop',30),('turn',24),('river',20)]:
+        c=np.tile(np.array([[.25,.75]]),(k,1));np.savez(adir/f'postflop_centroids_{street}.npz',centroids=c,bins=2)
+        if street!='river':np.savez(adir/f'postflop_table_{street}.npz',ids=np.array([1,2]),buckets=np.array([0,1]),centroid_hash=centroid_hash(c,2),n_buckets=k,bins=2,flop_runouts=0)
+    aid=abstraction_id(str(adir));monkeypatch.setattr(release,'D_ABSTRACTION',aid)
+    base=tmp_path/'frozen.db'
+    with closing(sqlite3.connect(base)) as c:
+        c.execute('PRAGMA journal_mode=WAL')
+        c.execute('CREATE TABLE training_metadata (key TEXT PRIMARY KEY,value TEXT)')
+        c.executemany('INSERT INTO training_metadata VALUES (?,?)',[(k,json.dumps(v)) for k,v in {**release.META,'abstraction_id':aid}.items()])
+        c.execute('CREATE TABLE info_sets (key TEXT PRIMARY KEY,cumulative_strategy TEXT)')
+        c.execute('INSERT INTO info_sets VALUES (?,?)',('pf_168_ip_','{"call":1}'));c.commit()
+    monkeypatch.setattr(release,'D_SHA256',release.sha256(base))
+    stamp={**release.STAMP,'abstraction_id':aid}
+    pop=tmp_path/'population.json';pop.write_text(json.dumps({'stamp':stamp,'counts':{'pf_168_ip_':{'c':1}}}))
+    jam=tmp_path/'jam.json';jam.write_text(json.dumps({'stamp':stamp,'bins':10,'params':{'alpha':10},'counts':{'all':[1]*10}}))
+    return base,adir,pop,jam,tmp_path/'bundle'
+
+
+def test_prepare_normalizes_copy_and_installs_only_allowlist(inputs,tmp_path):
+    base,adir,pop,jam,out=inputs
+    before=release.sha256(base)
+    release.prepare(base,adir,pop,jam,out)
+    assert release.sha256(base)==before
+    with closing(release.readonly(base)) as c:assert c.execute('PRAGMA journal_mode').fetchone()[0]=='wal'
+    with closing(release.readonly(out/release.DB_NAME)) as c:assert c.execute('PRAGMA journal_mode').fetchone()[0]=='delete'
+    digest=release.sha256(out/release.MANIFEST)
+    root=tmp_path/'clean-bot';paths=release.install(out,root,digest)
+    assert set(paths)=={*release.FILES,release.MANIFEST}
+    assert (root/'analysis/blueprints/blueprint_final_v3.db').is_file()
+    assert (root/'analysis/opponent_models/v3/jam_read.json').is_file()
+    # Standalone release copies need no writable directory or SQLite sidecars.
+    os.chmod(out/release.DB_NAME,0o444);os.chmod(out,0o555)
+    try:
+        with closing(release.readonly(out/release.DB_NAME)) as c:assert c.execute('SELECT count(*) FROM info_sets').fetchone()[0]==1
+    finally:os.chmod(out,0o755);os.chmod(out/release.DB_NAME,0o644)
+
+
+@pytest.mark.parametrize('kind',['asset','manifest_pin','extra_private','wrong_model','wrong_source'])
+def test_bundle_rejects_drift_and_private_files(inputs,kind):
+    base,adir,pop,jam,out=inputs
+    if kind=='wrong_model':
+        d=json.loads(pop.read_text());d['playerId']='synthetic-private';pop.write_text(json.dumps(d))
+        with pytest.raises(ValueError,match='aggregate'):release.prepare(base,adir,pop,jam,out)
+        assert not out.exists();return
+    if kind=='wrong_source':
+        with closing(sqlite3.connect(base)) as c:c.execute('INSERT INTO info_sets VALUES (?,?)',('extra','{}'));c.commit()
+        with pytest.raises(ValueError,match='source SHA256'):release.prepare(base,adir,pop,jam,out)
+        return
+    release.prepare(base,adir,pop,jam,out)
+    if kind=='asset':(out/'model_population.json').write_text('{}')
+    if kind=='extra_private':(out/'model_built_private.json').write_text('{}')
+    with pytest.raises(ValueError):release.verify(out,'0'*64 if kind=='manifest_pin' else None)
+
+
+def test_install_refuses_to_overwrite_other_assets(inputs,tmp_path):
+    release.prepare(*inputs)
+    root=tmp_path/'bot';p=root/'analysis/blueprints'/release.DB_NAME;p.parent.mkdir(parents=True);p.write_bytes(b'other')
+    with pytest.raises(ValueError,match='overwrite'):release.install(inputs[-1],root)
+    assert p.read_bytes()==b'other'
+
+
+def good_health():
+    return {'status':'ok','commit':'abc1234','blueprint':'blueprint_final_v3.db','iterations':1600000000,
+            'sessionNamespace':'policy1','policyId':'1'*64,'lookupCache':{'budgetBytes':16777216},'botVersion':'v3','keyFormat':'spr5a','menuMode':'capped_pj','abstraction':'v3',
+            'abstractionId':'676871128fe5d97fe1acd32df732e273fb9ebf34','debugOverlay':False,
+            'riverGadget':'auto','riverBackend':'python','riverAlgorithm':'cfrplus','subminimumAnchor':False,
+            'exploit':{'delta':.05},'jamRead':{'jams':1},'postflopTables':{'flop':True,'turn':True},
+            'riverMenu':{'name':'A','maxAggressions':5}}
+
+
+def test_health_requires_stack_not_just_build_sha():
+    d=good_health();assert health.check(d,'abc1234')
+    for field,value in [('blueprint','blueprint_final_v2.db'),('jamRead',False),('exploit',False),
+                        ('keyFormat','v2'),('debugOverlay',True),('botVersion','v2'),
+                        ('policyId','invalid'),('sessionNamespace','legacy'),
+                        ('lookupCache',{'budgetBytes':16777217,'accountedBytes':0,'entries':0}),
+                        ('lookupCache',{'budgetBytes':1,'accountedBytes':2,'entries':1})]:
+        with pytest.raises(ValueError):health.check({**d,field:value},'abc1234')
+
+
+def test_workflow_requires_manual_signoff_and_exact_validated_image():
+    repo=BOT.parents[1]
+    workflow=(repo/'.github/workflows/backend-deploy.yml').read_text()
+    validate,deploy=workflow.split('\n  deploy:\n',1)
+    assert 'aws-actions/configure-aws-credentials' not in validate
+    assert "if: github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main'" in deploy
+    assert 'environment: production' in deploy
+    assert 'ALLIN_V3_RESOURCE_GATE_COMMIT' in deploy and 'ALLIN_V3_RESOURCE_GATE_MANIFEST_SHA256' in deploy
+    assert deploy.index('Require recorded production resource sign-off') < deploy.index('aws-actions/configure-aws-credentials')
+    assert 'docker load' in deploy and 'docker push' in deploy and 'docker/build-push-action' not in deploy
+    assert 'ALLIN_RELEASE_MANIFEST_SHA256' in deploy
+    assert 'ALLIN_REQUIRE_V3_TESTS=1' in validate
+    assert 'ALLIN_PARITY_STRICT=1' in validate and 'skipped' in validate
+    assert 'target: native-tests' in validate
+    assert 'retention-days: 1' in validate
+
+
+def test_frontend_promotion_is_manual_and_uses_validated_bundle():
+    text=(BOT.parents[1]/'.github/workflows/frontend-deploy.yml').read_text()
+    validate,deploy=text.split('\n  deploy:\n',1)
+    assert 'npm run lint' in validate and 'npm run build' in validate
+    assert 'cloudflare/wrangler-action' not in validate
+    assert "if: github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main'" in deploy
+    assert 'environment: production' in deploy and 'validated-frontend' in deploy

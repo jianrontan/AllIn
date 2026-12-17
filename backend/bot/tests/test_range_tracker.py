@@ -269,14 +269,13 @@ def test_opponent_read_groups_combos():
 
 
 def test_public_view_json_serializable():
-    """public_view() is what the API actually returns (incl. botRead derived
-    from the live tracker); it must be JSON-clean -- no numpy scalars leaking
+    """public_view() is what the API actually returns (incl. the completed-hand
+    botRead); it must be JSON-clean -- no numpy scalars leaking
     from confidence/top-hand probs. to_dict()'s round-trip is tested above; this
     guards the DIFFERENT, untested API-response path."""
     import json
     s = GameSession.new('pv', 'pv', strategy_fn=_stub_strategy_fn)
-    # Play a few human/bot actions so the tracker has observed + (likely) a
-    # street has been revealed -> botRead.topHands is populated.
+    # Play a few human actions so the private tracker has observed decisions.
     guard = 0
     while s.data['status'] == 'in_hand' and guard < 8:
         if s.is_human_turn():
@@ -290,11 +289,83 @@ def test_public_view_json_serializable():
     view = s.public_view()
     # Must serialize without a "not JSON serializable" TypeError.
     json.dumps(view)
-    if view['botRead'] is not None:
+    if s.data['status'] != 'hand_over':
+        assert 'botRead' not in view
+    elif view['botRead'] is not None:
         assert isinstance(view['botRead']['confidence'], float)
         for th in view['botRead']['topHands']:
             assert isinstance(th['prob'], float)
     print("PASS test_public_view_json_serializable")
+
+
+def test_public_view_does_not_reveal_private_range_blockers():
+    """Changing only the bot's hidden cards must not change a debug-off response.
+
+    The different ranks produce different private reads even before a bet;
+    the same-rank hands with different suits also do so on flush-relevant boards.
+    Exercise both human seats on every street so neither rank nor flush-blocker
+    information can escape through the public read.
+    """
+    import copy
+    from src.game.game_session import _BOARD_COUNT
+
+    for human_seat in (0, 1):
+        for street in range(4):
+            s = GameSession.new('private-read', 'public-player', strategy_fn=uniform_fn)
+            d = s.data
+            d.update(human_seat=human_seat, street=street,
+                     community=['H4', 'H5', 'C6', 'D7', 'H8'])
+            d['p0_cards' if human_seat == 0 else 'p1_cards'] = ['HA', 'DK']
+            views, private_reads = [], []
+            for bot_hand in (['H2', 'D3'], ['C2', 'S3'], ['HT', 'DJ']):
+                d['p1_cards' if human_seat == 0 else 'p0_cards'] = bot_hand
+                tracker = RangeTracker(bot_hand, s.cards)
+                tracker.reveal(d['community'][:_BOARD_COUNT[street]])
+                d['opp_range'] = tracker.to_dict()
+                # Debug can intentionally contain private information; botRead
+                # must be absent even before the API removes this separate field.
+                d['bot_debug'] = [{'privateHole': list(bot_hand)}]
+                before = copy.deepcopy(d)
+                private_reads.append(s.opponent_read(6))
+                view = s.public_view()
+                assert 'botRead' not in view
+                assert view['botCards'] is None
+                view.pop('botDebug')             # production debug-off response
+                views.append(view)
+                assert d == before, 'export must not alter the private tracker/state'
+                assert s._load_range().hero_hole == tuple(bot_hand)
+            assert private_reads[0] != private_reads[2], 'fixture must exercise rank leakage'
+            if street > 0:
+                assert private_reads[0] != private_reads[1], 'fixture must exercise suit leakage'
+            assert views[0] == views[1] == views[2], (human_seat, street)
+    print("PASS test_public_view_does_not_reveal_private_range_blockers")
+
+
+def test_public_view_keeps_completed_hand_read():
+    """Once cards are revealed, the final private read can be shown safely."""
+    import json
+    s = GameSession.new('completed-read', 'public-player', strategy_fn=uniform_fn)
+    s.apply_action('fold')
+    assert s.data['status'] == 'hand_over'
+    expected = s.opponent_read(6)
+    view = s.public_view()
+    assert view['botCards'] is not None
+    assert expected is not None and view['botRead'] == expected
+    json.dumps(view)
+    s.start_next_hand()
+    assert 'botRead' not in s.public_view()
+    print("PASS test_public_view_keeps_completed_hand_read")
+
+
+def test_debug_view_shows_mid_hand_read():
+    """With the debug overlay (whose botDebug trace already exposes the bot's hand
+    bucket) the mid-hand read is shown; without it, never."""
+    s = GameSession.new('debug-read', 'debug-player', strategy_fn=uniform_fn)
+    assert s.data['status'] == 'in_hand'
+    assert 'botRead' not in s.public_view()
+    view = s.public_view(debug=True)
+    assert view['botRead'] is not None and view['botRead'] == s.opponent_read(6)
+    print("PASS test_debug_view_shows_mid_hand_read")
 
 
 def test_gamesession_reveal_removes_board_combos():
@@ -572,6 +643,9 @@ TESTS = [
     test_read_group_label,
     test_opponent_read_groups_combos,
     test_public_view_json_serializable,
+    test_public_view_does_not_reveal_private_range_blockers,
+    test_public_view_keeps_completed_hand_read,
+    test_debug_view_shows_mid_hand_read,
     test_hero_equity_nuts_is_one,
     test_hero_equity_dominated_is_zero,
     test_equity_action_mapping,

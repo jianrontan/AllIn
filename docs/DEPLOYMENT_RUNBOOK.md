@@ -11,16 +11,19 @@ For **day-to-day operations** (rotating IAM keys, upgrading the blueprint,
 diagnosing CI failures, dev workflow) — that's in
 `docs/private/MAINTENANCE.md` (gitignored, author-only).
 
-> **CI/CD is automated.** Everyday deploys are `git push` triggered by
-> `.github/workflows/backend-deploy.yml` + `frontend-deploy.yml`. The
-> manual 11-step runbook below is the **original one-shot launch
-> sequence**, kept as a reproducibility reference and a fallback if CI
-> ever breaks.
+> **Current rust-core release path (2026-12-17, not deployed).** Backend pushes and
+> pull requests validate only. Production changes require a manual main-branch
+> dispatch with `deploy=true`, the `production` environment's approval rules, and
+> exact commit/manifest resource-test pins. The validated image is promoted rather
+> than rebuilt after approval. The original v1 launch sequence below is historical.
+> Frontend pushes also build/lint only; its separate manual main-branch publish
+> promotes the tested bundle after production approval. This task did not merge, push,
+> publish assets, create cloud resources or deploy either component.
 
 ## Environment variables (deploy-relevant)
 
 - `ALLIN_BLUEPRINT_DB` — explicit path to the blueprint DB (overrides auto-resolution). The
-  resolver serves the top-level 25M (`blueprint_final.db`) by default; set this only to override.
+  v3 release image pins `blueprint_final_v3.db`; outside Docker the resolver picks the highest-iteration servable top-level blueprint.
 - `ALLIN_BLUEPRINT_SOURCE` — where the blueprint comes from: `local` (default, a file —
   what the image bakes in) or `s3` (download once + cache; stub, not wired in v1).
 - `ALLIN_BLUEPRINT_S3_URI` — `s3://bucket/key` of the blueprint (only when source = `s3`).
@@ -52,7 +55,7 @@ diagnosing CI failures, dev workflow) — that's in
   one-off debugging.
 - `ALLIN_LOG_LEVEL` — log level (default `INFO`).
 - `ALLIN_GIT_SHA` — build commit, surfaced in `/api/healthz` (set by CI; absent in dev is fine).
-- `ALLIN_BOT_VERSION` — coarse bot-version tag (`v1`/`v2`) for the recap `botVersion` AND the live
+- `ALLIN_BOT_VERSION` — coarse bot-version tag (`v1`/`v2`/`v3`) for the recap `botVersion` AND the live
   global per-version counters that drive the +EV card's v1/v2 numbers. Set it per deploy. UNSET
   degrades to the blueprint-NAME label (v1/v2) — never the build SHA (a SHA would mint unbounded
   per-version attrs on the global row). Must stay coarse in prod; never a SHA.
@@ -133,7 +136,7 @@ diagnosing CI failures, dev workflow) — that's in
     rust-core). When set, the facing-jam guard judges flop/turn jams against the pooled read of
     how strong human jams are, in both A/B arms. Unset (default) = off. A read fit for another
     blueprint (stamp mismatch) is logged and left off. Surfaced in healthz `jamRead`.
-  - `ALLIN_GADGET_ANCHOR` — river safe-gadget anchor: `auto` (default, ≤blueprint) | `belief`
+  - `ALLIN_GADGET_ANCHOR` — river safe-gadget anchor: `auto` (default, checks the projected-tree blueprint BR reference) | `belief`
     (max-exploit, **NO safety floor — never set in prod**) | `blueprint` | `confidence`. Invalid →
     warns + `auto`. Surfaced in healthz `riverGadget`.
   - `ALLIN_MMAP_POSTFLOP` — `1` extracts the baked `.npz` table members to `.npy` + memory-maps them
@@ -493,3 +496,94 @@ model, the `HumanModel` prior) would read the DBR policy, not D. The gadget's "n
 worse than the blueprint" then means "no worse than DBR". Whether to anchor these
 layers to D is an open decision (gate E of the plan's "Revised order after the
 2026-11-25 review"); no serving change is made now.
+
+
+## December 2026 v3 release preparation and remaining gates
+
+Selected candidate: D1.6B, `spr5a` / `capped_pj`, v3 30/24/20 card abstraction,
+Python/CFR+, river menu A, corrected `auto`, exploit read + jam read + tilt.
+DBR is not a release candidate. The bundle contains aggregate population/jam
+models only; private player profiles and raw hand exports must never be uploaded.
+
+Prepare a new local bundle (run from repository root; absolute inputs recommended):
+
+```bash
+.venv/bin/python backend/bot/scripts/prepare_v3_release.py prepare \
+  --base /absolute/path/to/snap_1600000000.db \
+  --abstraction-dir backend/bot/analysis/abstractions/v3 \
+  --population /absolute/path/to/model_population.json \
+  --jam-read /absolute/path/to/jam_read.json \
+  --out /absolute/path/to/new-release-folder
+.venv/bin/python backend/bot/scripts/prepare_v3_release.py verify \
+  --bundle /absolute/path/to/new-release-folder
+```
+
+The preparer pins the frozen D source SHA, verifies key/menu/card/model stamps,
+backs up the DB read-only and normalizes the copy to SQLite DELETE mode. It leaves
+the source unchanged. It emits nine allowlisted assets plus `release_manifest.json`;
+verification rejects file/hash drift and extra files. `install --bundle ...
+--bot-root backend/bot --manifest-sha256 ...` places artifacts in their serving
+locations and refuses to overwrite different existing files/symlinks. Run install
+in a clean staging checkout, not over development table symlinks.
+
+A real local candidate is prepared at
+`backend/bot/analysis/blueprints_rs/release_candidate_20261217/` (git-ignored),
+530.87 MiB. Manifest SHA256:
+`54a5ba1bfa09aa687af73ddfedcd7aa259ca298cb1853ffc63a67a29303f0f87`.
+Its standalone DB SHA256 is
+`e4749b6c3e8328a50684e7c24c4c97b07eba092fa8a22f9bb696d344503c75fb`.
+Local API health using this exact bundle passes the intended-stack checker.
+This is not an exact Linux image or production-shaped resource test.
+
+External gates, none performed by this task:
+
+1. Review and separately authorize publishing the allowlisted bundle to `assets-v3`;
+   set repository variable `ALLIN_V3_MANIFEST_SHA256` to the reviewed manifest hash.
+   CI deliberately fails before accepting unpinned/unavailable release assets.
+2. Validate the actual corrected release image with two workers/four threads,
+   multiple active and returning players, warmed caches, overlapping live and
+   Explorer solves, DynamoDB Local and frontend play-through. Record memory/latency,
+   clamp reasons and the full serving configuration. Old single-player mounted
+   Step G tests cannot certify this policy or the new release image.
+3. Record the exact tested full commit SHA in `ALLIN_V3_RESOURCE_GATE_COMMIT` and
+   manifest in `ALLIN_V3_RESOURCE_GATE_MANIFEST_SHA256`. Those must match the
+   dispatched source and reviewed assets before the deploy job assumes AWS access.
+4. Configure required reviewers for the GitHub `production` environment; request
+   the separate deployment sign-off. Use the manual main-branch workflow only then.
+
+CI now requires v3 Explorer integration via `ALLIN_TEST_V3_DB` and
+`ALLIN_REQUIRE_V3_TESTS=1`, runs native Rust tests and fresh serving parity fixtures
+with zero skips, and boots/checks the selected DB as the non-root production user.
+The final health contract checks D/1.6B/spr5a/capped_pj/v3, model/jam loading, debug
+redaction, solver settings, policy namespace and configured cache budget, not just SHA.
+The manual population-refit workflow fails closed until a verified v3 refit,
+publication and reload consumer is implemented; it cannot silently publish v2 data.
+Actual AWS IAM, Cloudflare origin restrictions/WAF, runtime secrets and rollback
+permissions still need account-side verification; no account configuration was read
+or modified in this task.
+
+### Policy sessions, private reads, cache and safety operations
+
+- Session data and lock keys carry a content/configuration/revision policy namespace.
+  An outer envelope hides game fields from legacy inactivity sweepers. Older raw v2
+  sessions cannot resume under D; new D sessions cannot be loaded or swept by the old
+  server on rollback. The client sees an ordinary expired-session 404 and starts a new
+  game. In-progress virtual hands expire without scoring/forfeit; historical player
+  totals and completed recaps are untouched. Rows leave through their normal TTL.
+- `botRead` is omitted during `in_hand`, even with the debug overlay enabled. Its
+  private-card blocker information is shown only after the hand ends. Production
+  must still keep `ALLIN_DEBUG_OVERLAY=0` for the separate private debug trace.
+- `ALLIN_LOOKUP_CACHE_BYTES` defaults to 16,777,216 per process and covers all cached
+  blueprint priors and all static/recent-player estimates together. Zero disables
+  retention; negative values are invalid. It does not cap model inputs, other caches,
+  allocator arenas, solver memory or RSS. Health `lookupCache` reports only the configured
+  budget; live occupancy and entries are not public hand-dependent signals. Refit closures have separate owner tokens.
+- Corrected `auto` checks confident reads and finite gadget iterates. A failed or
+  expired gadget returns the projected blueprint with an explicit clamp reason.
+  The reference check is local to the projected tree and chosen reaches. Projection
+  and BR work remain outside interruptible solve timing, so 24 seconds is a solve
+  budget, not a hard request limit. Other anchors, especially `confidence`/`belief`,
+  must not be represented as an unconditional D safety floor.
+- Gunicorn is pinned to 27.0.0. Offline regressions reject malformed transfer-encoding
+  whitespace previously accepted by 23.0.0; the threaded-worker startup/shutdown smoke
+  passes. No live proxy-chain exploit was established by the review.

@@ -353,9 +353,10 @@ def test_auto_anchor_branches_wiring():
             river_path=[])
         return info['anchor']
 
-    assert anchor_for('auto', None, trusted=True) == 'auto_exploit_trusted'
+    assert anchor_for('auto', None, trusted=True) in (
+        'auto_exploit_safe', 'auto_safe_fallback', 'auto_blueprint_fallback')
     assert anchor_for('auto', 1e9, trusted=False) == 'auto_exploit_safe'
-    assert anchor_for('auto', -1e9, trusted=False) == 'auto_safe_fallback'   # the CLAMP
+    assert anchor_for('auto', -1e9, trusted=False) == 'auto_blueprint_fallback'
     assert anchor_for('confidence', None, trusted=True) == 'confidence_exploit'
     assert anchor_for('confidence', None, trusted=False) == 'confidence_safe'
     db.close()
@@ -381,7 +382,7 @@ def test_safe_gadget_auto_records_decision():
     db.close()
     assert abs(sum(dist.values()) - 1.0) < 1e-9
     assert info.get('anchor') in (
-        'auto_exploit_trusted', 'auto_exploit_safe', 'auto_safe_fallback'), info.get('anchor')
+        'auto_exploit_safe', 'auto_safe_fallback', 'auto_blueprint_fallback'), info.get('anchor')
     print(f"PASS test_safe_gadget_auto_records_decision (anchor={info['anchor']}, "
           f"selfCheck={info.get('autoSelfCheck')})")
 

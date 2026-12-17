@@ -153,6 +153,25 @@ class UnsolvableSpot(ValueError):
     its read-off would be uniform. decide() counts it and falls back explicitly."""
 
 
+class _ProjectedBlueprintPolicy(RiverCFR):
+    """Read-only tree policy with the reference reach/EV interfaces, no CFR state.
+
+    Used when a finite gadget iterate fails the same per-spot check as the
+    exploit candidate. Reusing RiverCFR's read methods keeps navigation, EV gates
+    and native/reference callers on the exact strategy that was checked.
+    """
+
+    def __init__(self, tree, ba, strategies):
+        self.tree, self.ba, self.H = tree, ba, ba['H']
+        self.nodes = tree.decision_nodes
+        self._strategies = strategies
+
+    def average_strategy(self, nid):
+        return self._strategies[nid]
+
+    _strategy = average_strategy             # read-only current_values uses the same policy
+
+
 class RiverSubgameSolver(BlueprintStrategy):
     # C1: value-jam threshold -- at an UNTRAINED beyond-cap node, a hand whose
     # uniform-floor equity clears this bar is a monster that could re-jam for value /
@@ -190,14 +209,12 @@ class RiverSubgameSolver(BlueprintStrategy):
     # least trustworthy exactly where it most wants to move, so distrust it.
     _NONCONVERGED_MARGIN_MULT = 4.0
 
-    # 'auto' gadget anchor: how much MORE exploitable (relative slack on the blueprint's
-    # river best-response) the unsafe exploit strategy may be on a spot before the
-    # self-check falls back to the safe blueprint-anchored gadget. A small positive slack
-    # tolerates finite-iteration solve noise so the check doesn't flap on a near-tie.
-    _AUTO_SAFE_MARGIN = 0.05
+    # Numerical relative tolerance for auto's comparison to the projected
+    # blueprint BR reference, not a risk budget allowing 5% worse play.
+    _AUTO_SAFE_MARGIN = 1e-9
 
     # Share of the solve budget held back for the safe gadget when an exploit solve may
-    # fall back to it ('auto' / 'confidence' on an untrusted read). Without it the exploit
+    # fall back to it ('auto' always / 'confidence' on an untrusted read). Without it the exploit
     # solve could use the whole budget and the fallback ran on the 2 s floor, under-converged.
     _GADGET_RESERVE = 0.4
 
@@ -233,13 +250,13 @@ class RiverSubgameSolver(BlueprintStrategy):
         #     trading away read-based exploitation. The provable anchor.
         #   'belief' -- the tracked river-entry belief: safe RELATIVE to that belief and
         #     still read-aware, but a narrow-wrong belief isn't fully clamped to blueprint.
-        #   'confidence' (A) -- exploit (unsafe-v1) on a trusted+informative read, else
-        #     clamp to the 'blueprint' anchor. Cheap (one BR-walk-free gate), but clamps
-        #     even where the exploit was safe.
-        #   'auto' (B) -- like 'confidence' but, on an untrusted read, runs a per-spot
-        #     safety self-check and STILL exploits when that is within the blueprint's
-        #     river best-response. Gets unsafe-v1 exploitation when the read is good AND
-        #     the safe clamp when it isn't, at the cost of the self-check's BR walks.
+        #   'confidence' (A) -- heuristic: exploit (unsafe-v1) on a trusted+informative
+        #     read, else clamp to the 'blueprint' anchor. Confidence is not proof of
+        #     an accurate read, so this mode has no strict blueprint BR floor.
+        #   'auto' (B) -- check EVERY exploit candidate against the projected
+        #     blueprint's river best-response, including confident reads. Check the
+        #     finite gadget fallback too; if it fails, return the projected blueprint.
+        #     This is a per-spot projected-tree comparison, not full-game certification.
         # All built so the anchor can be chosen from measured exploitability / win-rate.
         if gadget_anchor not in ('belief', 'blueprint', 'confidence', 'auto'):
             raise ValueError("gadget_anchor must be 'belief', 'blueprint', 'confidence' "
@@ -524,9 +541,8 @@ class RiverSubgameSolver(BlueprintStrategy):
             'converged': bool(info.get('converged', False)),
             'anchor': info.get('anchor'),            # safe-gadget path taken (None = unsafe-v1)
         }
-        # Telemetry: tally exploit vs clamp for the safe-gadget anchors. 'exploit' in the
-        # label = unsafe-v1 was served (pre-filter or self-check cleared it); everything
-        # else ('*_safe_fallback', 'belief', 'blueprint') ran a gadget solve = clamp.
+        # 'exploit' = the direct candidate passed auto's check (or confidence's
+        # heuristic). Other anchors clamp via a gadget or projected-blueprint fallback.
         anchor = info.get('anchor')
         if anchor is not None:
             self.stats['gadget_exploit' if 'exploit' in anchor else 'gadget_clamp'] += 1
@@ -1126,41 +1142,47 @@ class RiverSubgameSolver(BlueprintStrategy):
         """Run the river solve under the safe-gadget policy (`anchor`, default
         self.gadget_anchor; 1b passes 'belief' to clamp to the turn promise) and
         return (cfr, info). 'belief'/'blueprint' anchor the re-solving gadget directly
-        (tracked reach vs uniform card-removal range). 'auto' EXPLOITS (unsafe-v1) when
-        that is provably within the blueprint's river best-response on THIS spot, and
-        otherwise falls back to the blueprint-anchored gadget -- the Phase-5a per-spot
-        safety self-check (mirrors tests/test_safe_river_gadget.py). A confidence
-        PRE-FILTER skips the check (and its best-response walks) when the read is already
-        trusted+informative -- the narrow-WRONG belief the self-check guards against is
-        unlikely there.
+        (tracked reach vs uniform card-removal range). 'auto' checks both the exploit
+        candidate and any finite gadget fallback against the SAME projected blueprint
+        BR reference on this tree. A failed gadget check returns that reference policy.
+        Confidence never bypasses the auto check. 'confidence' remains an explicitly
+        heuristic mode that trusts confident reads without this comparison.
 
-        Latency note: 'auto' runs TWO solves (unsafe + gadget) ONLY on the rare spot where
-        the read is untrusted AND the self-check trips; the pre-filter avoids the double
-        solve in the common (trusted) case, and 'belief'/'blueprint' always run one. A SHARED
-        wall-clock deadline (= self.time_budget) caps the double-solve at ONE budget total, so
-        the worst case is ~time_budget (+ a 2s gadget floor), not 2x -- this bounds the session-
-        lock hold time (the served bot holds the DynamoDB session lease while solving)."""
+        Latency note: 'auto' may run TWO solves (unsafe + gadget), with BR walks even
+        for a confident read. It always reserves time for the gadget. A SHARED
+        monotonic deadline includes time spent in projection/BR walks when allocating
+        auto's remaining gadget budget. An expired deadline returns the projected
+        blueprint directly. Individual projection/BR walks remain indivisible, so
+        self.time_budget is not a hard request or session-lock cap. Other anchor
+        modes retain their minimum gadget reserve."""
         import time
         from .blueprint_projection import blueprint_cfv, blueprint_strategy_on_tree
         anchor = anchor or self.gadget_anchor       # 1b may force 'belief' (turn-promise clamp)
         villain_seat = 1 - bot_seat
         raw = self.db.get_average_strategy if self.db else (lambda k: None)
-        _deadline = time.time() + self.time_budget   # shared cap across unsafe + gadget solves
+        _deadline = time.monotonic() + self.time_budget
         # Uniform card-removal villain range -- the robust ('blueprint') anchor + the
         # range the self-check measures exploitability over. PRESENCE mask (uniform=True),
-        # NOT the belief support: an observe()-driven hard zero must not drop a card-possible
-        # hand from the <=blueprint guarantee (the "robust to ANY villain hand" property).
+        # NOT the belief support: an observe()-driven hard zero must not drop a
+        # card-possible hand from the fixed, uniform-range BR comparison.
         uniform_villain = project_tracker(villain_tracker, ba, idx, uniform=True)
 
         def gadget(anchor_villain, optout=None):
+            if anchor == 'auto' and time.monotonic() >= _deadline:
+                return None, None                 # no extra solve past the deadline
             g0, g1 = (hero, anchor_villain) if bot_seat == 0 else (anchor_villain, hero)
             if optout is None:
                 # Opt-out CFVs must be on the SAME reaches the gadget weights with.
                 optout = blueprint_cfv(tree, ba, raw, g0, g1, villain_seat,
                                        self._postflop_menu, key_format=db_key_format(self.db) if self.db else None)
-            # The rest of the shared budget, but never less than the reserved share.
-            budget = max(2.0, self.time_budget * self._GADGET_RESERVE,
-                         _deadline - time.time())
+            remaining = _deadline - time.monotonic()
+            if anchor == 'auto':
+                if remaining <= 0.0:              # constructing opt-out CFVs used the rest
+                    return None, None
+                budget = remaining
+            else:
+                # Preserve the historical explicit-anchor/confidence policy.
+                budget = max(2.0, self.time_budget * self._GADGET_RESERVE, remaining)
             return solve_river_gadget(
                 tree, ba, hero, anchor_villain, optout, villain_seat,
                 max_iters=self.max_iters, check_every=self.check_every,
@@ -1175,18 +1197,17 @@ class RiverSubgameSolver(BlueprintStrategy):
             info['anchor'] = 'blueprint'
             return cfr, info
 
-        # --- 'confidence' (A) and 'auto' (B): solve unsafe, exploit on a trusted read ---
-        # A trusted read never falls back, so it gets the whole budget; otherwise leave
-        # the gadget its reserved share.
+        # Only the explicitly heuristic confidence mode may skip the BR check.
+        # Auto can reject even a confident read, so always reserve its gadget share.
         trusted = self._trust_read(villain_tracker)
+        trust_without_check = anchor == 'confidence' and trusted
         cfr, info = solve_river(
             tree, ba, reach0, reach1, max_iters=self.max_iters,
             check_every=self.check_every, gap_threshold=self.gap_threshold,
-            time_budget=(self.time_budget if trusted
+            time_budget=(self.time_budget if trust_without_check
                          else self.time_budget * (1.0 - self._GADGET_RESERVE)))
-        if trusted:
-            info['anchor'] = ('confidence_exploit' if anchor == 'confidence'
-                              else 'auto_exploit_trusted')   # pre-filter: skip the BR walks
+        if trust_without_check:
+            info['anchor'] = 'confidence_exploit'
             return cfr, info
         if anchor == 'confidence':
             # A: untrusted read -> straight to the safe blueprint-anchored gadget. Cheaper
@@ -1209,9 +1230,24 @@ class RiverSubgameSolver(BlueprintStrategy):
             info['autoSelfCheck'] = diag
             return cfr, info
         cfr_g, info_g = gadget(uniform_villain)          # over-exploiting -> safe gadget
-        info_g['anchor'] = 'auto_safe_fallback'
+        if cfr_g is None:
+            info_g = dict(info, fallbackReason='gadget_budget_exhausted')
+        else:
+            # A gadget's theoretical limit is not a certificate for a finite/time-
+            # truncated iterate. Measure its actual policy before returning it.
+            e_gadget = float((uniform_villain * cfr_g._br_value(
+                tree.root, villain_seat, hero, cfr_g.average_strategy)).sum())
+            info_g['autoGadgetCheck'] = {'eGadget': round(e_gadget, 3),
+                                        'eBlueprint': round(e_bp, 3)}
+            if e_gadget <= e_bp + self._AUTO_SAFE_MARGIN * (abs(e_bp) + 1.0):
+                info_g['anchor'] = 'auto_safe_fallback'
+                info_g['autoSelfCheck'] = diag
+                return cfr_g, info_g
+            info_g['fallbackReason'] = 'gadget_failed_check'
         info_g['autoSelfCheck'] = diag
-        return cfr_g, info_g
+        info_g.update(anchor='auto_blueprint_fallback', converged=False, gap=None,
+                      returnedPolicy='projected_blueprint')
+        return _ProjectedBlueprintPolicy(tree, ba, bp_strat), info_g
 
     # -- navigation along the realized river path ------------------------------
     def _navigate(self, tree, river_path):

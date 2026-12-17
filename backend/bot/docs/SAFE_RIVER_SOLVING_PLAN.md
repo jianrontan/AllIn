@@ -1,5 +1,23 @@
 # Safe river subgame solving (Phase 5a) — scope
 
+**Implementation correction, 2026-12-17 (rust-core, not deployed).** The old
+`auto` confidence shortcut skipped its safety comparison. The real default Python
+path, menu A / 275 iterations / 24 seconds, failed a confidently wrong-read fixture:
+villain BR 16.113684 chips versus 13.516050 against projected D. The earlier battery
+excluded that shortcut and did not certify the deployed path.
+
+Current `auto` checks every exploit candidate and the actual finite gadget policy
+against the same uniform-card-removal, projected-tree D reference, with numerical
+rather than 5% slack. A failed/expired gadget returns the projected D policy and
+reports `auto_blueprint_fallback`/`converged=False`. It uses a monotonic deadline and
+starts the gadget only with remaining time; indivisible projection/BR walks still
+prevent a hard HTTP wall-time promise. `confidence` remains an explicitly heuristic
+mode. Tests exercise actual `_safe_solve` and serving fallback paths in Python/Rust.
+The comparison is scoped to that tree/reference/reach model, not a universal
+full-game or per-hidden-hand exploitability bound. Re-measure latency and strength
+for this corrected policy before deployment; old Step F/G results are historical.
+
+
 **Goal.** Make the river solver *provably no more exploitable than the blueprint*, instead of
 the current "unsafe v1" that solves against the tracked ranges directly. This is the
 principled fix for the known **narrow-but-confidently-wrong belief** danger (L2/Inference #2):

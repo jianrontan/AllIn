@@ -14,7 +14,8 @@ import warnings
 import pytest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FIXTURES = os.path.normpath(os.path.join(HERE, '..', 'fixtures'))
+FIXTURES = os.path.normpath(os.environ.get(
+    'ALLIN_PARITY_FIXTURES', os.path.join(HERE, '..', 'fixtures')))
 BOT = os.path.normpath(os.path.join(HERE, '..', '..', 'bot'))
 STRICT = os.environ.get('ALLIN_PARITY_STRICT') == '1'
 

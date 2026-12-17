@@ -61,7 +61,7 @@ from src.storage.blueprint_db import BlueprintDB  # noqa: E402
 _BOT = os.path.join(os.path.dirname(__file__), '..')
 V2 = os.path.join(_BOT, 'analysis', 'blueprints', 'blueprint_final_v2.db')
 JAM_FRAC = 0.20              # RiverSubgameSolver.JAM_RANGE_FRACTION (and the postflop default)
-HUMAN_JAM_RATE = {0: 0.0023, 1: 0.017, 2: 0.017, 3: 0.020}
+from src.evaluation.model_policy import HUMAN_JAM_RATE, cap_voluntary_jam
 
 
 class GuardedPlayer(BlueprintPlayer):
@@ -150,14 +150,10 @@ class ModelPlayer(GuardedPlayer):
         probs = self._mcache[ck]
         _hand, _vis, street, _pot, _to_call, stack, _pattern, state, seat = self._ctx
         if 'allin' in legal and state is not None:
-            if 'allin' not in self._capped.state_legal_actions(street, state, seat, stack):
-                i = legal.index('allin')
-                cap = HUMAN_JAM_RATE[street]
-                if probs[i] > cap:
-                    self.n_capped += 1
-                    rest = probs.sum() - probs[i]
-                    probs = probs * ((1.0 - cap) / rest if rest > 1e-12 else 0.0)
-                    probs[i] = cap
+            trained = self._capped.state_legal_actions(street, state, seat, stack)
+            adjusted = cap_voluntary_jam(probs, legal, trained, street)
+            self.n_capped += int(not np.array_equal(adjusted, probs))
+            probs = adjusted
         return probs
 
 

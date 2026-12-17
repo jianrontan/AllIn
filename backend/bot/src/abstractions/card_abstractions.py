@@ -267,9 +267,11 @@ class CardAbstraction:
 
     # Bound the cache so a long training run (10M+ hands, mostly-distinct
     # postflop boards) can't grow it without limit. Cleared wholesale on
-    # overflow -- simple and safe: inference sessions never approach the cap,
-    # and postflop boards rarely repeat during training so evictions cost little.
-    _CACHE_CAP = 500_000
+    # overflow; boards rarely repeat, so evictions cost little. ~240 bytes an
+    # entry: the 500k default (~117 MB) suits training, NOT a 1 GB serving box
+    # with two workers, where a long-lived process DOES reach it (each board adds
+    # ~1,100 entries). The serving image sets ALLIN_BUCKET_CACHE_ENTRIES lower.
+    _CACHE_CAP = int(os.environ.get('ALLIN_BUCKET_CACHE_ENTRIES', 500_000))
 
     def __init__(self, abstraction_dir=None):
         # abstraction_dir: None = the root (v2) postflop abstraction. Readers bound

@@ -13,6 +13,8 @@ import math
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 _passed = _failed = 0
@@ -35,6 +37,7 @@ class _UniformDB:
         return None
 
 
+@pytest.mark.slow
 def test_best_response_walk_runs():
     from src.evaluation.best_response import BestResponseEvaluator
     ev = BestResponseEvaluator(_UniformDB(), seed=1)

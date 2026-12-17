@@ -121,7 +121,9 @@ class AIVATEstimator:
 
         # c2 (river-runout luck) needs B's range on the TURN board. Two sources:
         #   * 'river_range' (LIVE GameSession path): a snapshot of the bot's OWN on-model
-        #     RangeTracker belief about B at river entry -- duck-types as brange (.hands/.w).
+        #     RangeTracker belief about B BEFORE removing the river -- duck-types as
+        #     brange (.hands/.w). Old unmarked live records used a post-removal range;
+        #     skip that c2 unless action events allow reconstructing a turn range.
         #     More accurate than replaying LBR's BotRange (which can drift from the deployed
         #     tracker; BUG-008), so prefer it when present.
         #   * 'events' (capped match.py path): reconstruct B's range by replaying the
@@ -130,7 +132,7 @@ class AIVATEstimator:
         # the same-range mean over rivers), so c2 stays UNBIASED for any fixed range.
         c2 = 0.0
         rr = rec.get('river_range')
-        if rr is not None:
+        if rr is not None and rr.get('snapshot') == 'pre-river-removal-v1':
             c2 = self._river_correction(hand_a, rec['hand_b'], rr['turn_board'],
                                         rr['river_card'], rr['range'], rr['pot'])
         elif rec.get('events'):

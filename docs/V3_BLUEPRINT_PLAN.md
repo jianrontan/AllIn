@@ -1,4 +1,4 @@
-# v3 blueprint — plan and progress log (D1.6B selected; V3.12 pruning dropped; V3.13 DBR built with corrected 48M control/.5 forks; next = revised order A–H (2026-11-25); Phase 7 deployment pending)
+# v3 blueprint — D1.6B selected; DBR dropped; December deployment fixes implemented; release validation/sign-off pending
 
 Branch `rust-core`. Written 2026-11-09 after the BUG-027 investigation.
 Follows [PHASE6_ABSTRACTION_PLAN.md](PHASE6_ABSTRACTION_PLAN.md) (SPR buckets built,
@@ -1462,7 +1462,10 @@ increment), so the expected SE per increment is ~20–45 mbb/hand.
 4. Increments use AIVAT when it lowers the variance, else raw. The interval does not
    prove a small gain; live A/B stays the EV oracle.
 
-**Results (2026-12-17, 05:50; all 40 jobs clean).** mbb/hand, bot's perspective; each
+**Historical results (2026-12-17, 05:50; all 40 jobs clean).**
+The later deployment-review follow-up records the jam-cap/c2/settings issues and
+the corrected auto policy; these games do not certify that revised stack.
+ mbb/hand, bot's perspective; each
 increment is the paired difference to the arm before it (AIVAT, ±1 SE).
 
 | Increment | vs held-out model (54k) | vs D itself (26k) | Verdict |
@@ -1497,6 +1500,10 @@ increment is the paired difference to the arm before it (AIVAT, ±1 SE).
 read + tilt). Next: step G (hardening on the Micro profile).
 
 #### Step G — serving hardening (2026-12-17)
+
+**Historical measurements:** the safety/cache/deployment fixes later on December 17
+change the serving policy and validation scope. These numbers do not close the
+corrected release-image, two-worker/multi-user gate; see the deployment-review follow-up.
 
 Run under `eval_runs/20261217_stepG/` (git-ignored). Two containers built from the V3.7
 image with the current code mounted, each capped like the Lightsail Micro (`--cpus .25
@@ -2536,3 +2543,121 @@ Decided 2026-12-16 (the four open questions from the 2026-11-25 review):
 
 Still open:
 - Phase 7 deployment, which needs its own sign-off.
+
+
+## 2026-12-17 deployment review fixes (not deployed)
+
+Five independent reviews covered security, serving/concurrency, frontend contracts,
+cloud/release wiring and evaluation. The review was against `67b720b`; this follow-up
+fixes the verified findings in the working tree. No merge, push, asset publication,
+cloud resource or deployment action was performed.
+
+- **Private read leak:** mid-hand `botRead` exposed private-card blockers despite
+  debug redaction. It is now omitted until hand end. Complete public-response
+  regressions vary three private hands, both seats and all streets.
+- **Safety bypass:** actual `auto` trusted reads skipped their check, and a default
+  Python/A-menu fixture gave villain BR 16.113684 chips vs projected D 13.516050.
+  Every auto candidate and finite gadget is now checked, using numerical tolerance;
+  failing/expired gadgets return the projected D reference with explicit telemetry.
+  The monotonic deadline no longer grants a forced extra gadget slice after expiry.
+  This is a fixed-tree/reach reference check, not full-game certification.
+- **Cache fan-out:** 20k entries per fit times up to 2k retained fits could overwhelm
+  the Micro. One thread-safe, 16 MiB-accounted process budget now covers blueprint
+  priors and every static/recent-player estimate. Owner tokens isolate refits and
+  weak references avoid retaining DB objects. This does not prove whole-process RSS.
+- **Cutover/rollback:** policy-namespaced session/lock keys and enveloped payloads
+  prevent old/new workers and legacy sweepers from reinterpreting each other's hands.
+  Incompatible hands expire without scoring, while player/recap stores stay intact.
+- **Explorer:** replayed session patterns/pending translations are authoritative for
+  cap jams and all-ins. V3 skips the unused legacy adapter/table allocation. Strict
+  v3 integration tests accept an explicit release DB and fail on absent required assets.
+- **Evaluation:** a shared state-aware cap preserves trained jams; the former Step F
+  0.8 -> 0.0023 cap error is covered. Evaluation gets a separate pre-river-removal
+  snapshot; solver entry ranges stay conditioned. Old unmarked live records skip c2.
+  Serving defaults are 275 iterations / 24 seconds; untimed runs are explicitly
+  experimental. Source/model/solver provenance is recorded and changing inputs rejected.
+- **Release:** an allowlisted, hash-manifested standalone DELETE-mode D bundle is
+  prepared locally. CI uses the selected DB, required v3 integration, native tests,
+  fresh serving parity and non-root image health. Pushes validate only. Production
+  requires a deliberate main dispatch, environment approval and exact resource pins;
+  the validated image is promoted without rebuilding. Refits fail closed until wired.
+- **Dependency framing:** Gunicorn 27.0.0 replaces the older permissive parser;
+  malformed framing and gthread compatibility tests pass locally.
+
+### Which old results remain evidence?
+
+Historical training results and the selected D blueprint remain intact. The saved
+Step F raw/c3-only arrays still support the original keep-unless-losing rule:
+
+| Held-out-model increment, mbb/hand ± 1 SE | Raw | c3 only |
+|---|---:|---:|
+| Human layers (A4-A1) | +96.2 ± 28.5 | +91.5 ± 27.4 |
+| Full stack (A4-A0) | +118.4 ± 35.3 | +113.7 ± 34.3 |
+
+Existing stored c2 values are not repairable from those arrays. More importantly,
+these old games used the wrong voluntary-jam classifier, 200/untimed river settings
+and the old trusted-read bypass. They do not validate the corrected serving policy.
+Run corrected bounded quality and production-image resource checks before promotion;
+count intentional safe clamps explicitly rather than treating them as hidden errors.
+The earlier Step G 'closed' verdict is historical: its one-player/one-worker mounted
+image timings and memory extrapolation do not close this new gate. The 5-second
+river target remains unmet and 24 seconds is not a hard HTTP latency ceiling.
+
+The local candidate bundle, health contract and external publication/resource/
+approval gates are documented in `docs/DEPLOYMENT_RUNBOOK.md` December release section.
+No DBR/BR/LBR/parameter sweep, retraining or sustained performance run was started
+as part of these repairs. The card abstraction and D's learned weights are unchanged.
+
+
+Verification of the repair set: 697 non-slow backend tests pass (one artifact-
+dependent legacy check skipped; 16 slow checks deselected), 48 Rust unit tests and
+95 existing parity checks pass. An additional fresh working-tree serving fixture
+export passes all 15 selected parity checks with zero skips (MCCFR groups excluded
+from this serving gate). `ALLIN_PARITY_FIXTURES` can select a scratch fixture folder;
+the historical directory remains the default. Focused repair checks pass 38 tests,
+and 13 release-DB safety checks pass across Python/Rust (these counts overlap with
+broader suites). Four Gunicorn parser/gthread checks pass using a temporary local
+listener; frontend lint/build, workflow YAML/inline-shell syntax and diff checks pass.
+The final release/health/promotion-gate suite has ten checks. Fresh fixture metadata
+warns about the uncommitted working tree; it was generated from these current sources.
+Local evidence is in `analysis/blueprints_rs/eval_runs/20261217_deployment_fixes/`.
+None of these is an executed Linux image build or the required sustained resource/
+strength comparison for the corrected policy.
+
+### Corrected step G: release image, two workers, concurrent players (2026-12-17 evening)
+
+Run under `eval_runs/20261217_stepG2/` (git-ignored; `load.py`, `start_rc*.sh`). The actual
+release-candidate image was built from a clean staging copy with the allowlisted bundle
+installed (`prepare_v3_release.py install`, manifest `54a5ba1b…`), no mounted code. Micro
+caps (`--cpus .25 --memory 1g`), two gunicorn workers x four threads, every store on
+DynamoDB Local, exploit + live last-N (N=100, refresh 50) on, debug overlay on for
+telemetry. Load: four players at once for 40 hands, then the same four returning for 40 more,
+plus an Explorer river solve every 20 s. v2 was run the same way (v37 image + current code
+mounted, same caps) as the baseline.
+
+| p50 / p95 (s) | v3, before cache fix | v3, cache caps | v2, cache caps |
+|---|---|---|---|
+| Bot turn, preflop-turn | 4.7 / 12.0 | 3.4 / 10.3 | 5.6 / 13.8 |
+| Bot turn, river | 4.8 / 23.8 | 5.7 / 27.1 | 6.1 / 29.3 |
+| Next hand | 3.1 / 9.8 | 2.5 / 12.4 | 3.5 / 11.7 |
+| Explorer river solve (p50) | 16.8 | 14.1 | 20.5 |
+| Container memory, end | 781 MB, rising ~9 MB/min | 607 MB, flat | 814 MB, flat |
+| Errors | 0 | 3 x 503 "server busy" | 0 |
+
+- **Memory (BUG-045):** the first run never levelled off. Training-sized bucket caches
+  (500k entries each) would have pushed two workers past 1 GB. With 20k-entry caps in the
+  image, v3 plateaus around 600 MB. v2 plateaus higher (~814 MB) under the same caps;
+  without them prod v2 has the same unbounded-to-the-cap growth.
+- **Strength path:** every river solve passed the strict `auto` check (17, 27 and 25
+  `auto_exploit_safe`, no fallbacks). v3 decisions were on trained keys except a handful the
+  guards handled (855/859, 653/654); v2 808/822.
+- **Latency:** four simultaneous players plus Explorer solves saturate a quarter CPU for both
+  bots. v3 is no slower than v2 (faster on non-river turns), but p95 waits of 10-14 s and
+  river waits up to ~50 s (queued behind the single solve permit) are a capacity limit of the
+  Micro, not a v3 regression. The 503s were requests that gave up waiting for that permit.
+- **Frontend:** a full hand played through the dev frontend against this container and
+  DynamoDB Local; the v3 version appears in the bot-version dropdown on its own.
+
+Verdict: v3 passes the corrected resource gate relative to v2 on the Micro (memory with the
+cache caps; latency no worse). Whether the Micro is big enough for several simultaneous
+players is a separate, pre-existing capacity question for both bots.

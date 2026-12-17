@@ -27,8 +27,10 @@ Run: python tests/test_safe_river_gadget.py
 """
 import os
 import sys
+from pathlib import Path
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -42,6 +44,7 @@ from src.subgame.range_inputs import hand_index_map, project_tracker
 from src.abstractions.hand_evaluator import HandEvaluator
 from src.abstractions.card_abstractions import CardAbstraction
 from src.game.range_tracker import RangeTracker
+from src.subgame.river_subgame_solver import RiverSubgameSolver
 
 _EVAL = HandEvaluator()
 _CARDS = CardAbstraction()
@@ -146,7 +149,7 @@ def run(menu_name="A"):
             e_unsafe = _villain_br(meas, tree, ba, villain_seat, hero_reach, villain_true, unsafe_fn)
             e_gbel = _villain_br(meas, tree, ba, villain_seat, hero_reach, villain_true, gbel_fn)
             e_gbp = _villain_br(meas, tree, ba, villain_seat, hero_reach, villain_true, gbp_fn)
-            # 'auto' self-check (RiverSubgameSolver gadget_anchor='auto', no pre-filter):
+            # Reference comparison only; actual auto dispatch is tested below.
             # measure the unsafe strategy vs the blueprint over the same UNIFORM range the
             # live check uses, exploit iff within the blueprint BR + margin, else gad(bp).
             from src.subgame.river_subgame_solver import RiverSubgameSolver as _RSS
@@ -238,6 +241,168 @@ def test_gadget_increment_equivalence():
     assert worst < 1e-9, (f"chunked run_gadget != single-shot ({worst:.2e}) -- the villain "
                           "gadget regret is not persisting across increments")
     print("PASS test_gadget_increment_equivalence")
+
+
+def _d_reference_spot(max_iters=275):
+    """The deployment review's confident-wrong-read counterexample (no human data)."""
+    from src.storage.blueprint_db import BlueprintDB
+    default = (Path(__file__).resolve().parents[1] / 'analysis/blueprints_rs' /
+            'blueprint_par_cappedpj_spr5a_v3_rs_20261117_004017_0100db_snaps' /
+            'snap_1600000000.db')
+    base = Path(os.environ.get('ALLIN_TEST_V3_DB', str(default)))
+    if not base.exists():
+        if os.environ.get('ALLIN_REQUIRE_V3_TESTS') == '1':
+            pytest.fail('required D1.6B serving snapshot is not installed')
+        pytest.skip('the D1.6B snapshot is not installed')
+    db = BlueprintDB(base, read_only=True)
+    solver = RiverSubgameSolver(db, max_iters=max_iters, check_every=40,
+                               time_budget=24.0, safe_gadget=True, gadget_anchor='auto')
+    board, hole, seat, pot, behind = _SPOTS[2]
+    ba = build_board_arrays(board, solver._evaluator, solver._cards, streets=(3,))
+    idx = hand_index_map(ba)
+    hero = RangeTracker((), solver._cards)
+    hero.reveal(board)
+    villain = RangeTracker(hole, solver._cards)
+    villain.reveal(board)
+    tree = build_river_tree(pot, (behind, behind), menu=solver.menu,
+                            raise_menu=solver.raise_menu,
+                            max_aggressions=solver.max_aggressions)
+    return db, solver, board, hole, seat, pot, behind, ba, idx, hero, villain, tree
+
+
+@pytest.mark.parametrize('anchor,unsafe,gadget,want,clock', [
+    ('auto', 0.0, None, 'auto_exploit_safe', None),
+    ('auto', 1.0, 0.0, 'auto_safe_fallback', None),
+    ('auto', 1.0, 1.0, 'auto_blueprint_fallback', None),
+    ('confidence', 1.0, None, 'confidence_exploit', None),
+    ('auto', 1.0, None, 'auto_blueprint_fallback', [0.0, 25.0]),
+    ('auto', 1.0, None, 'auto_blueprint_fallback', [0.0, 10.0, 25.0]),
+    ('auto', 1.0, 0.0, 'auto_safe_fallback', [0.0, 10.0, 15.0]),
+])
+def test_actual_auto_dispatch_and_budget_without_artifacts(monkeypatch, anchor, unsafe, gadget, want, clock):
+    """Call production dispatch with controlled BR values; no blueprint assets needed."""
+    from types import SimpleNamespace
+    from src.subgame import river_subgame_solver as module
+    from src.subgame import blueprint_projection as projection
+    budgets, gadget_calls, optout_calls = [], [], []
+
+    class Policy:
+        def __init__(self, bad):
+            self.bad = bad
+
+        def average_strategy(self, nid):
+            return np.array([[1.0 - self.bad, self.bad]])
+
+        def _br_value(self, node, br_player, hero, strategy_fn):
+            return np.array([strategy_fn(0)[0, 1]])
+
+    def solve(*args, **kwargs):
+        budgets.append(kwargs['time_budget'])
+        return Policy(unsafe), {'iters': 8, 'converged': True, 'gap': 0.0}
+
+    def solve_gadget(*args, **kwargs):
+        gadget_calls.append(kwargs['time_budget'])
+        assert gadget is not None
+        return Policy(gadget), {'iters': 8, 'converged': True, 'gap': None}
+
+    monkeypatch.setattr(module, 'solve_river', solve)
+    monkeypatch.setattr(module, 'solve_river_gadget', solve_gadget)
+    monkeypatch.setattr(module, 'project_tracker', lambda *a, **k: np.ones(1))
+    def optout(*args, **kwargs):
+        optout_calls.append(True)
+        return np.zeros(1)
+
+    monkeypatch.setattr(projection, 'blueprint_cfv', optout)
+    monkeypatch.setattr(projection, 'blueprint_strategy_on_tree',
+                        lambda *a, **k: {0: np.array([[1.0, 0.0]])})
+    solver = RiverSubgameSolver.__new__(RiverSubgameSolver)
+    solver.db, solver.max_iters, solver.check_every = None, 8, 4
+    solver.gap_threshold, solver.time_budget = None, 24.0
+    solver._postflop_menu, solver.gadget_anchor, solver.guard_confidence = None, anchor, 0.2
+    tracker = SimpleNamespace(confidence=1.0, w=np.array([1.0, 0.0]))
+    assert solver._trust_read(tracker)
+    tree = SimpleNamespace(root=object(), decision_nodes=[])
+    with monkeypatch.context() as timing:
+        if clock is not None:
+            import time
+            ticks = iter(clock)
+            timing.setattr(time, 'monotonic', lambda: next(ticks))
+        cfr, info = solver._safe_solve(tree, {'H': 1}, np.ones(1), np.ones(1),
+                                       np.ones(1), np.ones(1), 0, tracker, {})
+    assert info['anchor'] == want
+    if anchor == 'auto':
+        assert budgets == [24.0 * (1.0 - solver._GADGET_RESERVE)]
+        assert 'autoSelfCheck' in info
+        assert bool(gadget_calls) == (gadget is not None)
+        if gadget is not None:
+            assert 'autoGadgetCheck' in info
+        if want == 'auto_blueprint_fallback':
+            np.testing.assert_array_equal(cfr.average_strategy(0), [[1.0, 0.0]])
+            assert not info['converged'] and info['gap'] is None
+        if clock is not None:
+            assert len(optout_calls) == int(len(clock) > 2)
+            if clock[-1] >= 24.0:
+                assert not gadget_calls
+                assert info['fallbackReason'] == 'gadget_budget_exhausted'
+            else:
+                assert gadget_calls == [24.0 - clock[-1]]
+    else:
+        assert budgets == [24.0] and not gadget_calls
+
+
+@pytest.mark.parametrize('backend', ['python', 'rust'])
+@pytest.mark.parametrize('wrong,max_iters', [(False, 275), (True, 275), (True, 1)])
+def test_actual_auto_checks_returned_policy(monkeypatch, backend, wrong, max_iters):
+    """Check the actual served method, including a finite gadget and both backends.
+
+    Previously the confident wrong case returned auto_exploit_trusted and raised
+    villain BR by 2.5976 chips above D on this projected tree. One iteration also
+    tests that an unfinished gadget is not assumed safe merely because it ran.
+    """
+    if backend == 'rust':
+        pytest.importorskip('allin_core')
+    monkeypatch.setenv('ALLIN_RIVER_BACKEND', backend)
+    db, solver, board, hole, seat, pot, behind, ba, idx, hero_t, villain_t, tree = _d_reference_spot(max_iters)
+    try:
+        hero = project_tracker(hero_t, ba, idx)
+        true = project_tracker(villain_t, ba, idx, uniform=True)
+        if wrong:
+            live = np.flatnonzero(villain_t.w)
+            villain_t.w[:] = 0.0
+            villain_t.w[live[-1]] = 1.0
+        villain_t.confidence = 1.0
+        villain = project_tracker(villain_t, ba, idx)
+        if wrong:
+            assert solver._trust_read(villain_t)
+        cfr, info = solver._safe_solve(tree, ba, hero, villain, hero, villain,
+                                       seat, villain_t, idx)
+        bp = blueprint_strategy_on_tree(tree, ba, db.get_average_strategy,
+                                         solver._postflop_menu, key_format='spr5a')
+        bp_ev = _villain_br(cfr, tree, ba, 1 - seat, hero, true, lambda nid: bp[nid])
+        actual_ev = _villain_br(cfr, tree, ba, 1 - seat, hero, true, cfr.average_strategy)
+        assert actual_ev <= bp_ev + 1e-7, (backend, wrong, max_iters, info, actual_ev, bp_ev)
+        assert info['anchor'] != 'auto_exploit_trusted'
+        assert 'autoSelfCheck' in info
+        if max_iters == 1:
+            assert info['anchor'] == 'auto_blueprint_fallback'
+            assert not info['converged'] and info['gap'] is None
+            assert info['returnedPolicy'] == 'projected_blueprint'
+            # The baseline adapter must work through actual navigation, EV gates
+            # and sampling, not only through the diagnostic BR walk above.
+            ps = {'street': 'river', 'community': board, 'hole_cards': hole,
+                  'opp_range': villain_t, 'hero_range': hero_t,
+                  'riverEntryPot': pot, 'riverEntryStacks': (behind, behind),
+                  'botSeat': seat, 'seat': seat, 'riverPath': ['check'],
+                  'pot': pot, 'p0_stack': behind, 'p1_stack': behind}
+            legal = ['check', 'bet_small', 'bet_medium', 'bet_large', 'allin']
+            action = solver.decide('review_untrained_key', legal, ps)
+            assert action in legal or action.startswith(('bet_custom_', 'raise_custom_'))
+            assert solver.stats['fallback'] == solver.stats['zero_reach'] == 0
+            assert solver.stats['gadget_clamp'] == 1
+            assert solver.last_debug['anchor'] == 'auto_blueprint_fallback'
+            assert not solver.last_debug['converged']
+    finally:
+        db.close()
 
 
 TESTS = [test_gadget_blueprint_anchor_no_more_exploitable,

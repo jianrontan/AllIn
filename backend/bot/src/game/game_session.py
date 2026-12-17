@@ -268,6 +268,7 @@ class GameSession:
         # Turn/river-entry snapshots of both beliefs (frozen before that street's
         # betting) that the subgame solvers consume; filled when the street is dealt.
         d['river_entry_opp'] = None
+        d['river_chance_opp'] = None  # evaluation only: BEFORE the river is removed
         d['river_entry_bot'] = None
         d['turn_entry_opp'] = None
         d['turn_entry_bot'] = None
@@ -730,6 +731,11 @@ class GameSession:
         d['history'] = []
         d['bet_pattern'] = ''
 
+        # A chance control variate must use a range independent of the realized
+        # river. Keep this separate from the solver's post-removal entry range.
+        if d['street'] == 3:
+            d['river_chance_opp'] = d.get('opp_range')
+
         # Newly-dealt board cards are now impossible for either player to hold.
         # reveal() is model-free, so it runs regardless of strategy_fn.
         board_now = d['community'][:_BOARD_COUNT[min(d['street'], 3)]]
@@ -921,7 +927,7 @@ class GameSession:
     # Redacted view for the frontend
     # ------------------------------------------------------------------
 
-    def public_view(self):
+    def public_view(self, debug=False):
         d = self.data
         human, bot = d['human_seat'], 1 - d['human_seat']
         hand_over = d['status'] == 'hand_over'
@@ -1028,12 +1034,12 @@ class GameSession:
             'customBounds': custom_bounds,
             'actionLog': action_log,
             'result': d['result'],
-            # The bot's belief about the human's hand (confidence + top hands).
-            # Safe to show: it's a guess about the human's OWN cards and never
-            # reveals the bot's cards. None when tracking is disabled. Kept after
-            # the hand ends so the player can still see the FINAL read/confidence
-            # (the tracker holds its last state until the next hand is dealt).
-            'botRead': self.opponent_read(6),
+            # The private tracker removes the bot's hole cards, so even grouped it
+            # reveals the bot's blockers (BUG-037). Show it once the hand is over
+            # (botCards are revealed then) or with the debug overlay, whose botDebug
+            # trace already exposes the bot's hand bucket mid-hand. The read is
+            # only displayed behind the frontend's Debug toggle.
+            **({'botRead': self.opponent_read(6)} if hand_over or debug else {}),
             # Per-decision bot trace for the optional debug overlay: the info-set
             # key the blueprint was queried with, its strategy there, and (river
             # solver only) the subgame-solve diagnostics. SPOILER: the info-set key

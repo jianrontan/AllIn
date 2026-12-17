@@ -132,13 +132,24 @@ python tests/run_evaluation.py --db analysis/blueprints/blueprint_20260518_16090
 ### Branch rust-core (Rust core + v3 blueprint work; not on main yet)
 Plans and progress logs: `docs/RUST_CORE_PLAN.md`, `docs/PHASE6_ABSTRACTION_PLAN.md`,
 `docs/V3_BLUEPRINT_PLAN.md` — read the relevant one first.
-- **Status (2026-11-25):** D1.6B selected; V3.13 DBR built, with corrected 48M P_max=0
-  control and P_max=0.5 forks (2026-11-22); next = the revised order A–H in
-  `docs/V3_BLUEPRINT_PLAN.md` ("Revised order after the 2026-11-25 review"). E pruning
-  was dropped (2026-11-17). Older reset-clock pilots (2026-11-21) are legacy (BUG-034);
-  new forks keep regret-visit counters and reset only averages (`preserve_regret_clock_v2`).
-  Use a new run directory when changing fork recipes. No DBR policy is selected; the
-  corrected tilt rerun is deferred; Phase 7 deploy requires separate sign-off.
+- **Status (2026-12-17):** D1.6B (`spr5a`, `capped_pj`, v3 cards) is the v3 base.
+  DBR failed held-out gain/cost gates and is dropped; pruning E is dropped. The intended
+  stack is D + Python/CFR+ river menu A + `auto` + aggregate human read/jam read/tilt.
+  The December deployment review found and fixed a mid-hand `botRead` leak, trusted-read
+  safety bypass, lookup-cache fan-out, cross-policy session restore, Explorer normalization/
+  duplicate bucketing, and evaluation river/jam-cap issues. `auto` now checks both exploit
+  and finite gadget policies against the projected-tree D reference, falling back to that
+  reference if necessary. This is not a universal full-game safety certificate.
+  Lookup memos share a 16 MiB process budget (`ALLIN_LOOKUP_CACHE_BYTES`); this is not an RSS cap.
+  API session/lock keys are policy-namespaced and payloads enveloped, so incompatible
+  cutover/rollback hands expire instead of mixing policies. In-progress hands are not
+  forfeited or scored on expiration; completed-hand/player stores remain separate.
+  Old Step F results/Step G timings describe the old `auto` policy. Corrected production-
+  image, two-worker/multi-user latency/memory and bounded strength checks remain required.
+  The local allowlisted bundle is prepared, but release upload, repository pins and
+  production approval remain external gates. Backend/frontend pushes validate only; deploy is manual,
+  main-only, protected-environment and resource-pin gated. Nothing has been deployed.
+  See `docs/V3_BLUEPRINT_PLAN.md` December review follow-up and the deployment runbook.
 - **DBR (V3.13):** `backend/bot/scripts/export_dbr_counts.py` (anonymous fit/holdout counts)
   and `backend/bot/scripts/train_dbr.py` (two-role fork from a frozen D snapshot, paired
   checkpoints, `--workers` ≥ 2). Runs live in `backend/bot/analysis/blueprints_rs/dbr_*`
@@ -172,7 +183,7 @@ Plans and progress logs: `docs/RUST_CORE_PLAN.md`, `docs/PHASE6_ABSTRACTION_PLAN
   auto-resolution accept stamped spr5 / `capped_pj` / named-abstraction blueprints. At the
   preflop cap a live 5-bet of any size is recorded as the trained jam `a`, and the bot plays
   exactly fold/call/allin there. Still v2-only and failing closed: the PyPokerEngine `Player`
-  and the Hand Explorer (`/api/strategy/from-hand` returns 501; Phase 7). `scripts/measure_serving_memory.py` reports
+  and the Hand Explorer (now builds v3 keys from replayed full histories). `scripts/measure_serving_memory.py` reports
   a blueprint's serving RSS.
 - **V3.16 / V3.12:** `--key-format spr5a` carries the previous aggressors on flop/turn
   and SPR on river. New postflop key calls require explicit `key_format` and `tags`.
