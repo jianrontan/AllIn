@@ -1551,7 +1551,7 @@ keys; `/api/abstractions` reports the served blueprint's buckets (river 20, not 
 key layout. Test: `tests/test_explorer_v3_api.py`.
 
 **Verdict:** v3 is servable on the Micro profile: it fits in memory, every live key is
-trained, and river latency is no worse than prod. One open item before deploy: the
+trained, and river latency is no worse than prod. One open item before deploy (closed below): the
 slower non-river decisions (p95 +1.5 s).
 
 **Non-river latency profiled and fixed (2026-12-17).** In-process profile (Flask test
@@ -1596,6 +1596,24 @@ remaining calls are first reads of new keys (cold SQLite pages), the expensive o
 A long-lived worker hits more (gunicorn recycles one every ~500 requests). What's left
 per decision is spread thin: equity table indexing, first-touch blueprint reads, session
 deepcopy, postflop bucketing. No single hot spot remains.
+
+**Micro-cap re-measure (2026-12-17, ee69c45 + d06adc2).** Step G's setup unchanged
+(`start_containers.sh`, `--cpus .25 --memory 1g`, 1 worker, `serve_probe.py` seed 7,
+150 hands each, v2 and v3 side by side), current code mounted:
+
+| p50 / p95 / max (s) | v2 step G | v2 now | v3 step G | v3 now |
+|---|---|---|---|---|
+| Bot turn (non-river) | 1.8 / 2.9 / 3.2 | 0.8 / 1.4 / 1.8 | 2.0 / 4.4 / 6.7 | 0.9 / 1.4 / 1.7 |
+| Next hand | 2.1 / 2.5 / 2.7 | 0.4 / 1.2 / 1.4 | 2.1 / 4.7 / 5.2 | 0.4 / 1.1 / 1.3 |
+| River bot turn | 0.3 / 23.6 / 24.1 | 0.4 / 16.3 / 24.2 | 0.5 / 20.5 / 25.0 | 0.4 / 14.0 / 24.3 |
+| 150 hands, wall time | 753 s | 426 s | 1029 s | 442 s |
+| Worker anonymous memory | 290 MB | 335 MB | 323 MB | 338 MB |
+
+Every v3 decision was on a trained key (411/411), no HTTP errors. Non-river p95 is now
+1.4 s, level with v2 and a third of step G's 4.4 s. Memory: 2 workers ≈ 680 MB
+anonymous plus reclaimable file cache, still inside 1 GB. The river p95 also fell (the
+guards share `hero_equity`), but the worst case still hits the 24 s solve budget, as in
+prod today; the 5 s river target stays open for both. **The step G open item is closed.**
 
 #### Pooled counts for the DBR rebuild (2026-12-16; built ahead of step C, per the rebuild-once rule)
 
