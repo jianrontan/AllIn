@@ -27,9 +27,9 @@ const INTRO_KEY = 'allin_intro_dismissed';
 const ACTION_VERB = {
     fold: 'Fold', check: 'Check', call: 'Call', allin: 'All-in',
     bet_small: 'Bet small', bet_medium: 'Bet medium', bet_large: 'Bet large',
-    bet_xlarge: 'Bet xlarge', bet_overbet: 'Overbet',
+    bet_xlarge: 'Bet xlarge', bet_overbet: 'Overbet', bet_overbet2: 'Overbet 2×',
     raise_small: 'Raise small', raise_medium: 'Raise medium', raise_large: 'Raise large',
-    raise_overbet: 'Raise overbet',
+    raise_overbet: 'Raise overbet', raise_overbet2: 'Raise overbet 2×',
     // bet_xlarge is preflop-open-only; actionVerb maps a preflop bet_* to raise_*,
     // so this entry is what the xlarge open actually renders as ("Raise xlarge").
     raise_xlarge: 'Raise xlarge',
@@ -41,8 +41,8 @@ const ACTION_VERB = {
 // xlarge - the 4th preflop open - after large too).
 const ACTION_ORDER = {
     fold: 0, check: 1, call: 2,
-    bet_small: 3, bet_medium: 4, bet_large: 5, bet_xlarge: 6, bet_overbet: 7,
-    raise_small: 8, raise_medium: 9, raise_large: 10, raise_overbet: 11,
+    bet_small: 3, bet_medium: 4, bet_large: 5, bet_xlarge: 6, bet_overbet: 7, bet_overbet2: 7.5,
+    raise_small: 8, raise_medium: 9, raise_large: 10, raise_overbet: 11, raise_overbet2: 11.5,
     allin: 12,
 };
 
@@ -380,6 +380,7 @@ function AiGame() {
     const [showRunout, setShowRunout] = useState(false);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState(null);
+    const [notice, setNotice] = useState(null);
     const [customAmt, setCustomAmt] = useState('');
     // True while the bot's turn (incl. a slow river solve) is in flight, so the UI
     // can show a "thinking" indicator after the new card has been revealed.
@@ -547,11 +548,26 @@ function AiGame() {
 
     // Returns true on success, false if it bailed or errored (so callers can
     // decide whether to clear input).
+    // A 404 mid-game means the server no longer has this session: it expired, or a
+    // bot update retired it (unfinished hands are cancelled, not scored). Reconnect
+    // can't bring it back, so start a fresh game instead of stranding the player.
+    const restartExpired = async () => {
+        clearStoredSessionId();
+        const v = await newGame();
+        if (v.playerId) adoptPlayerId(v.playerId);
+        if (v.sessionId) setStoredSessionId(v.sessionId);
+        setView(v);
+        setError(null);
+        setNotice('That game ended on the server (it expired or the bot was updated), '
+            + 'so a new game has started. The unfinished hand was not counted.');
+    };
+
     const run = async (fn) => {
         if (inFlight.current) return false;   // ignore overlapping submits
         inFlight.current = true;
         setBusy(true);
         setError(null);
+        setNotice(null);
         let ok = false;
         try {
             let v = await fn();
@@ -575,6 +591,10 @@ function AiGame() {
             }
             ok = true;
         } catch (e) {
+            if (e.status === 404) {
+                try { await restartExpired(); } catch (e2) { setError(e2.message); }
+                return false;
+            }
             setError(e.message);
             // The action may have been rejected because the hand already ended (e.g. the
             // inactivity sweeper folded an abandoned idle hand). Re-sync authoritative state so
@@ -606,6 +626,10 @@ function AiGame() {
         try {
             setView(await getGameState(view.sessionId));
         } catch (e) {
+            if (e.status === 404) {
+                try { await restartExpired(); } catch (e2) { setError(e2.message); }
+                return;
+            }
             setError(e.message);
         }
     };
@@ -713,11 +737,15 @@ function AiGame() {
         const hands = Number(lifetime.hands) || 0;
         const rate = hands ? bb / hands : 0;
         const cls = bb > 0 ? 'text-emerald-400' : bb < 0 ? 'text-rose-400' : 'text-neutral-400';
-        const f = (v, dp) =>
-            `${v > 0 ? '+' : ''}${v.toLocaleString(undefined, { maximumFractionDigits: dp })}`;
+        // Round first, then sign (no "-0"). The total keeps one decimal: pots move in
+        // 0.5 BB steps, so whole-BB rounding showed a +2.5 BB win as "+3 BB".
+        const f = (v, dp) => {
+            const r = Number(v.toFixed(dp)) || 0;
+            return `${r > 0 ? '+' : ''}${r.toLocaleString(undefined, { maximumFractionDigits: dp })}`;
+        };
         return (
             <span className="text-xs tabular-nums text-neutral-400">
-                You <span className={`font-semibold ${cls}`}>{f(bb, 0)} BB</span>
+                You <span className={`font-semibold ${cls}`}>{f(bb, 1)} BB</span>
                 <span className="text-neutral-600">
                     {' '}({f(rate, 2)} BB/hand) · {hands.toLocaleString()} hands
                 </span>
@@ -929,6 +957,10 @@ function AiGame() {
                                 : view.yourHand} />
                     </div>
                 </div>
+
+                {notice && !error && (
+                    <p className="mt-4 text-center text-sm text-amber-300/90">{notice}</p>
+                )}
 
                 {error && (
                     <div className="mt-4 flex items-center justify-center gap-3 text-sm">

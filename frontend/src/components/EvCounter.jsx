@@ -7,10 +7,17 @@ import React, { useEffect, useState } from 'react';
 import { getStats } from '../api';
 import VersionFilter from './VersionFilter';
 
-const fmtSigned = (bb) => `${bb > 0 ? '+' : ''}${bb.toLocaleString(undefined, {
-    maximumFractionDigits: 0,
-})}`;
-const fmtRate = (v) => `${v > 0 ? '+' : ''}${v.toFixed(2)}`;   // BB/hand, 2 dp
+// Round FIRST, then sign: otherwise an empty or tiny total prints as "-0" / "-0.00"
+// (e.g. a version with no hands yet, where botNet = -0). One decimal: pots move in
+// 0.5 BB steps, and whole-BB rounding showed a -2.5 BB total as "-2 BB".
+const fmtSigned = (bb) => {
+    const r = Math.round(bb * 10) / 10 || 0;
+    return `${r > 0 ? '+' : ''}${r.toLocaleString(undefined, { maximumFractionDigits: 1 })}`;
+};
+const fmtRate = (v) => {                                      // BB/hand, 2 dp
+    const r = Number(v.toFixed(2)) || 0;
+    return `${r > 0 ? '+' : ''}${r.toFixed(2)}`;
+};
 
 // ONE shared /api/stats poll for ALL mounted EvCounter instances (e.g. AiGame renders a desktop
 // + a mobile copy). Instances subscribe; the loop runs only while >=1 is mounted, a late
