@@ -1554,6 +1554,30 @@ key layout. Test: `tests/test_explorer_v3_api.py`.
 trained, and river latency is no worse than prod. One open item before deploy: the
 slower non-river decisions (p95 +1.5 s).
 
+**Non-river latency profiled and fixed (2026-12-17).** In-process profile (Flask test
+client, the probe's seeded human, 60 hands, full CPU): the gap is not v3-specific. v2 as
+served pays the same cost (bot turn p50 0.42 s, p95 0.85 s; v3 0.54 / 0.86 s; next-hand
+0.67 s both). ~94% of it is the pre-river tilt's equity: `RangeTracker.hero_equity` runs
+~120 runouts x ~1,200 opponent hands through pure-Python phevaluator, 4-5 times per
+decision (full range, then each bet size's calling range). The container's v2/v3
+difference was which spots each run reached, not the blueprint.
+
+Fix (`range_tracker.py`): `hero_equity` evaluates all showdowns in one
+`allin_core.rank_batch` call (the parity-tested Rust port of `rank7`, already built into
+the image) and caches the win/tie table per (hero, board, runouts), so the tilt's
+repeated calls on one spot share one pass. Same runouts, card removal and averaging;
+equal to the loop within 2e-15 on every street. Without `allin_core`, or on a repeated
+card, it falls back to the loop unchanged. Cache: 8 spots, 1-2 MB each per worker.
+
+| v3, full CPU | before | after |
+|---|---|---|
+| Bot turn (non-river) p50 / p95 | 0.54 / 0.86 s | 0.065 / 0.18 s |
+| Next hand p50 / p95 | 0.67 / 0.69 s | 0.056 / 0.11 s |
+
+What's left is the tilt's opponent-model lookups. Tests: 207 related pass, plus
+`test_hero_equity_batch_matches_loop`. Not yet re-measured under the Micro cap (step G's
+container p95s ran ~3.5x the full-CPU ones). Prod v2 pays the same equity cost today.
+
 #### Pooled counts for the DBR rebuild (2026-12-16; built ahead of step C, per the rebuild-once rule)
 
 `export_dbr_counts.py --estimator pooled-eb-v1 --pool-alpha 10` replaces exact-spot

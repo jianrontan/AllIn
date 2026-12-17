@@ -59,6 +59,75 @@ _RANKS = ['2', '3', '4', '5', '6', '7', '8', '9', 'T', 'J', 'Q', 'K', 'A']
 _SUITS = ['H', 'D', 'C', 'S']
 _FULL_DECK = [s + r for r in _RANKS for s in _SUITS]
 _ALL_COMBOS = list(combinations(_FULL_DECK, 2))   # 1326 two-card combos
+# hero_equity's batch evaluator: allin_core.rank_batch is the Rust port of rank7 (same
+# Cactus-Kev values, parity-tested); card id = index into _FULL_DECK. Without the
+# extension, hero_equity keeps the pure-Python loop.
+try:
+    from allin_core import rank_batch as _RANK_BATCH
+except ImportError:                                   # extension not built
+    _RANK_BATCH = None
+_CARD_ID = {c: i for i, c in enumerate(_FULL_DECK)}
+
+
+_SHOWDOWN_CACHE = OrderedDict()     # (hero, board, runouts) -> (column of hand, score, valid)
+_SHOWDOWN_CACHE_MAX = 8             # one live spot asks 4-5 times (the tilt); 1-2 MB per entry
+_SHOWDOWN_LOCK = threading.Lock()
+
+
+def _equity_batch(hero, board, runouts, live):
+    """hero_equity's loop as a cached win/tie table: the same runouts, card removal and
+    per-runout weighted average (equal up to float summation order)."""
+    col, score, valid = _showdown_table(hero, board, runouts)
+    idx = np.fromiter((col[h] for h, _ in live), dtype=np.intp, count=len(live))
+    w = np.fromiter((wt for _, wt in live), dtype=float, count=len(live))
+    eq = score[:, idx] @ w
+    wt = valid[:, idx] @ w
+    ok = wt > 0.0
+    return float(np.mean(eq[ok] / wt[ok])) if ok.any() else 0.5
+
+
+def _showdown_table(hero, board, runouts):
+    """Per runout x opponent hand (every hand clear of hero + board): score 1 when the hero
+    wins, .5 on a tie, 0 on a loss, and whether the runout leaves that hand possible. One
+    rank_batch pass; the weights are applied by the caller, so the tilt's repeated equity
+    calls on one spot (full range, then each calling range) share it."""
+    key = (tuple(hero), tuple(board), tuple(runouts))
+    with _SHOWDOWN_LOCK:
+        hit = _SHOWDOWN_CACHE.get(key)
+        if hit is not None:
+            _SHOWDOWN_CACHE.move_to_end(key)
+            return hit
+    dead = set(hero) | set(board)
+    hands = [h for h in _ALL_COMBOS if h[0] not in dead and h[1] not in dead]
+    R, H, need = len(runouts), len(hands), len(runouts[0])
+    ro = np.array([[_CARD_ID[c] for c in r] for r in runouts], dtype=np.uint8).reshape(R, need)
+    base = np.array([_CARD_ID[c] for c in board], dtype=np.uint8)
+    h1 = np.array([_CARD_ID[h[0]] for h in hands], dtype=np.uint8)
+    h2 = np.array([_CARD_ID[h[1]] for h in hands], dtype=np.uint8)
+    hero_rows = np.empty((R, 7), dtype=np.uint8)
+    hero_rows[:, 0] = _CARD_ID[hero[0]]
+    hero_rows[:, 1] = _CARD_ID[hero[1]]
+    hero_rows[:, 2:2 + len(base)] = base
+    hero_rows[:, 2 + len(base):] = ro
+    hr = np.asarray(_RANK_BATCH(hero_rows))
+    valid = np.ones((R, H), dtype=bool)                # the runout leaves the hand possible
+    for j in range(need):
+        valid &= (h1[None, :] != ro[:, j, None]) & (h2[None, :] != ro[:, j, None])
+    ri, hi = np.nonzero(valid)
+    rows = np.empty((len(ri), 7), dtype=np.uint8)
+    rows[:, 0] = h1[hi]
+    rows[:, 1] = h2[hi]
+    rows[:, 2:2 + len(base)] = base
+    rows[:, 2 + len(base):] = ro[ri]
+    orr = np.asarray(_RANK_BATCH(rows))
+    score = np.zeros((R, H))                           # 1 hero wins, .5 tie (lower = stronger)
+    score[ri, hi] = np.where(hr[ri] < orr, 1.0, np.where(hr[ri] == orr, 0.5, 0.0))
+    entry = ({h: i for i, h in enumerate(hands)}, score, valid)
+    with _SHOWDOWN_LOCK:
+        _SHOWDOWN_CACHE[key] = entry
+        while len(_SHOWDOWN_CACHE) > _SHOWDOWN_CACHE_MAX:
+            _SHOWDOWN_CACHE.popitem(last=False)
+    return entry
 
 
 # --------------------------------------------------------------------------
@@ -346,6 +415,8 @@ class RangeTracker:
                 if w > 0.0 and h[0] not in dead and h[1] not in dead]
         if not live:
             return 0.5
+        if _RANK_BATCH is not None and len(dead) == len(hero) + len(board):  # no repeated card
+            return _equity_batch(hero, board, runouts, live)
 
         total_eq = 0.0
         total_ro = 0

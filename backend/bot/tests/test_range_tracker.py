@@ -332,6 +332,38 @@ def test_hero_equity_nuts_is_one():
     print("PASS test_hero_equity_nuts_is_one")
 
 
+def test_hero_equity_batch_matches_loop():
+    """The allin_core batch path (with its cached win/tie table) gives the pure-Python
+    loop's equity on every street, for repeated weights on one spot (cache hits), a
+    single live hand, and falls back to the loop on a repeated card."""
+    import random
+    from src.game import range_tracker as rt
+    if rt._RANK_BATCH is None:
+        print("SKIP test_hero_equity_batch_matches_loop (allin_core not built)")
+        return
+    rng = random.Random(3)
+    for t_ in range(16):
+        deck = list(rt._FULL_DECK)
+        rng.shuffle(deck)
+        hero, board = deck[:2], deck[2:2 + (0, 3, 4, 5)[t_ % 4]]
+        t = RangeTracker(tuple(hero), CARDS)
+        for rep in range(2):
+            t.w = np.array([rng.random() if rng.random() < 0.6 else 0.0 for _ in t.hands])
+            if rep and t_ % 3 == 0:
+                t.w[:] = 0.0
+                t.w[rng.randrange(len(t.w))] = 1.0
+            fast = t.hero_equity(hero, board)
+            saved, rt._RANK_BATCH = rt._RANK_BATCH, None
+            try:
+                slow = t.hero_equity(hero, board)
+            finally:
+                rt._RANK_BATCH = saved
+            assert abs(fast - slow) < 1e-12, (hero, board, fast, slow)
+    t = RangeTracker(('CQ', 'SQ'), CARDS)            # hero card also on the board
+    assert 0.0 <= t.hero_equity(['CQ', 'SQ'], ['HK', 'SQ', 'D7', 'C2']) <= 1.0
+    print("PASS test_hero_equity_batch_matches_loop")
+
+
 def _hand_index(tracker, a, b):
     """Index of the {a,b} combo regardless of stored card order."""
     target = {a, b}
@@ -525,6 +557,7 @@ def test_observe_solved_per_hand_update():
 
 TESTS = [
     test_observe_solved_per_hand_update,
+    test_hero_equity_batch_matches_loop,
     test_initial_hand_count,
     test_reveal_card_removal,
     test_uniform_model_no_confidence_loss,
