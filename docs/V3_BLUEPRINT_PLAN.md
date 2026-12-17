@@ -1496,6 +1496,64 @@ increment is the paired difference to the arm before it (AIVAT, ±1 SE).
 **Verdict:** v3 ships as the full stack (D1.6B + river solver + exploit read + jam
 read + tilt). Next: step G (hardening on the Micro profile).
 
+#### Step G — serving hardening (2026-12-17)
+
+Run under `eval_runs/20261217_stepG/` (git-ignored). Two containers built from the V3.7
+image with the current code mounted, each capped like the Lightsail Micro (`--cpus .25
+--memory 1g`, one gunicorn worker, exploit on), run side by side so they share the same
+conditions: **v2 as served in prod** and **the v3 full stack** (D1.6B, its 15 player
+models, the jam read). `scripts/serve_probe.py` played 150 hands against each over HTTP,
+the way the frontend does: a seeded random human with checks/calls, folds, named sizes,
+custom amounts and the odd shove.
+
+| | v2 (prod today) | v3 |
+|---|---:|---:|
+| Worker memory: anonymous / file cache | 290 / 187 MB | 323 / 347 MB |
+| Bot decision, not river: p50 / p95 / max | 1.8 / 2.9 / 3.2 s | 2.0 / 4.4 / 6.7 s |
+| Bot river decision (solver): p50 / p95 / max | 0.3 / 23.6 / 24.1 s | 0.5 / 20.5 / 25.0 s |
+| Next hand (deal + bot's first action): p95 | 2.5 s | 4.7 s |
+| Human action: p95 | 0.17 s | 0.29 s |
+| Bot decisions on untrained keys (unguarded) | 0 of 387 (10 guarded) | **0 of 445 (all trained)** |
+| HTTP errors | 0 | 0 |
+
+- **Memory: pass.** Prod runs two workers that each load their own copy, so v3 needs
+  about 2 × 323 = 650 MB of anonymous memory (v2: 580 MB) plus file cache, which is
+  shared and reclaimable. That fits in 1 GB, with less headroom than v2.
+- **River latency: no regression.** Both hit the solve's time budget on the deepest
+  spots (p95 ~21–24 s); v3 is not worse. The V3.7 target (p95 ≤ 5 s) is not met by
+  either, as before; that gate stays open and is not new to v3.
+- **Other bot decisions: slower.** p95 4.4 s vs 2.9 s (next hand 4.7 vs 2.5 s). The
+  cause is not yet profiled (candidates: the tilt and range-tracker work on D's larger
+  keys, and cold reads from the 400 MB SQLite file at 0.25 CPU). Worth profiling before
+  launch; players will feel it on preflop and flop.
+- **API smoke: pass.** 150 hands, 445 bot decisions, every one on a trained key, no
+  errors. The CPU cap is a proxy (it was unstable in V3.7); the side-by-side comparison
+  is the reliable part, not the absolute seconds.
+
+**BUG-027 replay** (`scripts/bug027_replay.py`, v2 vs D):
+
+| Check | v2 | D (v3) | |
+|---|---|---|---|
+| BB facing the 4-bet: fold / call / jam | 27% / 74% / — | 45% / 30% / 24% | pass: folds and jams now |
+| AA / KK jam | — (calls 98% / 97%) | AA 18% (calls 82%), KK 75% | partial: KK jams, AA mostly traps |
+| Flop lead-shove range: top pair or better | 6% | 41% | pass |
+| J9s 4-bets | 10% | 2% | the line is rarely reached now |
+| J9hh call vs the shove range | +107 chips (eq 0.66) | +13 chips (eq 0.42) | call stays +EV vs D's own range |
+
+The flat-call-everything leak is fixed: the BB now jams or folds facing the 4-bet, and
+the flop shove range is value-heavy. AA trapping is a legitimate mix, not the bug.
+J9 calling the shove is still +EV against D's own range (+13 chips); against tight
+human shove ranges it would be a fold (equity 0.20–0.36), which is the jam read's job.
+
+**Explorer fixes found while preparing the local server (7f4f3da):** the Hand Explorer
+returned 501 on v3 and the Key Explorer could not build v3 keys. Both now work on spr5a
+keys; `/api/abstractions` reports the served blueprint's buckets (river 20, not 10) and
+key layout. Test: `tests/test_explorer_v3_api.py`.
+
+**Verdict:** v3 is servable on the Micro profile: it fits in memory, every live key is
+trained, and river latency is no worse than prod. One open item before deploy: the
+slower non-river decisions (p95 +1.5 s).
+
 #### Pooled counts for the DBR rebuild (2026-12-16; built ahead of step C, per the rebuild-once rule)
 
 `export_dbr_counts.py --estimator pooled-eb-v1 --pool-alpha 10` replaces exact-spot
