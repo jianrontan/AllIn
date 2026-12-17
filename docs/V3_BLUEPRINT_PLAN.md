@@ -2661,3 +2661,25 @@ mounted, same caps) as the baseline.
 Verdict: v3 passes the corrected resource gate relative to v2 on the Micro (memory with the
 cache caps; latency no worse). Whether the Micro is big enough for several simultaneous
 players is a separate, pre-existing capacity question for both bots.
+
+### Corrected strength check (pre-registered 2026-12-17, before any result)
+
+The deployment-review fixes changed the served stack (strict `auto`: every exploit
+candidate checked, 40% of the budget held for the gadget; serving river settings 275
+iterations / 24 s; the opponent's voluntary-jam cap fixed; c2 now uses the range before the
+river is removed). Step F's games predate all four, so this re-checks the claim that matters
+for shipping: the full stack still beats D alone out-of-sample.
+
+- **Harness / inputs:** as step F (`measure_stack_layers.py`; bot model = the 11 fit players'
+  population; jam read refit on those players only; opponent = the 4 held-out players'
+  population model with the human shove-rate cap). Current code, serving defaults.
+- **Arms:** A0 (D + guards, no river solve), A1 (+ river solver), A4 (full stack). A2/A3 are
+  skipped: step F found the exploit and jam reads change <0.3% of hands.
+- **Size:** 20 jobs x 2k hands = 40k hands, new seeds 1701-1720, vs the held-out model only
+  (the D-opponent cost check passed in step F and the changes don't touch it).
+  Run under `eval_runs/20261217_stepF2/`, 10 concurrent.
+- **Rules:** (1) no errors, solver fallbacks or zero-reach spots; report `auto` anchors.
+  (2) Pass if neither the full stack (A4 − A0) nor the human layers (A4 − A1) is
+  significantly losing (95% upper bound < 0). (3) Report both against step F
+  (+119 ± 34, +96 ± 27); a gap beyond ~2 combined SE gets investigated before deploy.
+  AIVAT where it lowers the variance, else raw, as in step F.
