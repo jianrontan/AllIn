@@ -20,6 +20,32 @@ const bullets = (points) => (
 
 export const ANNOUNCEMENTS = [
     {
+        // DRAFT: set id + date to the actual launch day before the frontend deploy.
+        id: 'botv3-2026-12-18',
+        date: 'December 18, 2026',
+        title: 'Bot v3 is live',
+        body: (
+            <>
+                <p className="mb-3">It's been a while! Here's what's new:</p>
+                {bullets([
+                    'Bot v3 is here: 1.6 billion iterations of self-play, about 30 times more '
+                        + 'training than v2. I rewrote the training engine in Rust to make that possible.',
+                    'It now pays attention to stack depth on the flop and turn, and reads river '
+                        + 'hands in finer detail.',
+                    'In bot-vs-bot testing, v3 beats v2 by about 39 BB per 100 hands.',
+                    'The hidden feature got an upgrade too. It has learned a thing or two about '
+                        + 'how people here like to go all-in :)',
+                    'The leaderboard and the Bot vs humans card now have a v3 option, so you can '
+                        + 'see how it stacks up.',
+                    'Plus a few fixes: a game that expires on the server now restarts cleanly '
+                        + 'instead of getting stuck, and the 2x overbet button has a proper label.',
+                ])}
+                <p className="mt-3">Good luck,</p>
+                <p className="font-medium text-amber-300/90">Ron</p>
+            </>
+        ),
+    },
+    {
         id: 'leaderboard-2026-06-23',
         date: 'June 23, 2026',
         title: 'Bot v2 is live + a new leaderboard',

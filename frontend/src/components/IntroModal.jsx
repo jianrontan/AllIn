@@ -9,7 +9,7 @@ const BULLETS = [
     <>Every hand starts both stacks at <b>100&nbsp;BB</b>, no rebuys, no top-ups,
         but your <b>cross-hand P/L</b> is tracked.</>,
     <>Custom bet sizes welcome, type any amount in BB.</>,
-    <>The bot is <b>trained, not scripted</b>, it learned through ~25&nbsp;M hands of
+    <>The bot is <b>trained, not scripted</b>, it learned through ~1.6&nbsp;B hands of
         self-play and re-solves the river live.</>,
     <>Your record contributes to the <b>+EV counter</b> on the homepage. Sign in
         to appear on the ranked leaderboard.</>,
