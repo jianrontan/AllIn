@@ -216,6 +216,7 @@ jobs:
               "ALLIN_WORKERS":"2","ALLIN_THREADS":"4","ALLIN_MAX_REQUESTS":"50000",
               "ALLIN_LOOKUP_CACHE_BYTES":"16777216",
               "ALLIN_RIVER_CACHE_BOARDS":"20000","ALLIN_MMAP_POSTFLOP":"0",
+              "ALLIN_BUCKET_CACHE_ENTRIES":"20000","ALLIN_RIVER_BUCKET_ENTRIES":"20000",
               "ALLIN_SOLVE_PERMITS":"1","ALLIN_EXPLORER_PERMITS":"1"
             }))' current.json > containers.json
           jq .publicEndpoint current.json > endpoint.json

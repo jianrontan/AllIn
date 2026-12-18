@@ -29,6 +29,10 @@ wasn't caught earlier, retrain impact, and lessons. Append new bugs at the top.
   (default 500k, training unchanged); the image sets 20k (~5 MB each). Boards rarely repeat
   across hands, and the range tracker keeps its own per-board maps (128 boards) for hands in
   play. The same soak then plateaued at ~600-615 MB. Tests pass with 2k-entry caps.
+  Follow-up (Codex review, 2026-12-18): the deploy merges the old Lightsail environment, so a
+  stale larger value there would beat the image default. The deploy now pins both caps (and
+  `ALLIN_RIVER_CACHE_BOARDS`) at 20k, healthz reports them as `bucketCaches`, and
+  `check_v3_health.py` fails the deploy if any is missing or above 20k.
 - **Lesson:** a cap is not a budget. Size every cache for the box it runs on, and soak with
   several players long enough to reach the caps.
 

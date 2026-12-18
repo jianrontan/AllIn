@@ -578,6 +578,11 @@ or modified in this task.
   retention; negative values are invalid. It does not cap model inputs, other caches,
   allocator arenas, solver memory or RSS. Health `lookupCache` reports only the configured
   budget; live occupancy and entries are not public hand-dependent signals. Refit closures have separate owner tokens.
+- `ALLIN_BUCKET_CACHE_ENTRIES` / `ALLIN_RIVER_BUCKET_ENTRIES` (code default 500,000, sized
+  for training) cap the per-worker hand-bucket caches. The image sets 20,000 and the deploy
+  pins 20,000 (with `ALLIN_RIVER_CACHE_BOARDS`), overriding any older service value. Health
+  `bucketCaches` reports the three limits in force; deploy verification rejects any above
+  20,000 (BUG-045).
 - Corrected `auto` checks confident reads and finite gadget iterates. A failed or
   expired gadget returns the projected blueprint with an explicit clamp reason.
   The reference check is local to the projected tree and chosen reaches. Projection

@@ -67,6 +67,11 @@ def test_health_endpoint():
         body = resp.get_json()
     check('/api/test reports a status', bool(body) and 'status' in body, f'(got {body})')
     check('/api/test reports the active blueprint', 'blueprint' in body, f'(got {body})')
+    if body.get('status') == 'ok':
+        caps = body.get('bucketCaches') or {}
+        check('/api/test reports the bucket-cache limits in force',
+              set(caps) == {'bucketEntries', 'riverBucketEntries', 'riverBoards'}
+              and all(type(v) is int and v > 0 for v in caps.values()), f'(got {caps})')
 
 
 if __name__ == '__main__':

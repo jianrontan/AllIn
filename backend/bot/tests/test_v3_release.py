@@ -85,7 +85,8 @@ def test_install_refuses_to_overwrite_other_assets(inputs,tmp_path):
 
 def good_health():
     return {'status':'ok','commit':'abc1234','blueprint':'blueprint_final_v3.db','iterations':1600000000,
-            'sessionNamespace':'policy1','policyId':'1'*64,'lookupCache':{'budgetBytes':16777216},'botVersion':'v3','keyFormat':'spr5a','menuMode':'capped_pj','abstraction':'v3',
+            'sessionNamespace':'policy1','policyId':'1'*64,'lookupCache':{'budgetBytes':16777216},
+            'bucketCaches':{'bucketEntries':20000,'riverBucketEntries':20000,'riverBoards':20000},'botVersion':'v3','keyFormat':'spr5a','menuMode':'capped_pj','abstraction':'v3',
             'abstractionId':'676871128fe5d97fe1acd32df732e273fb9ebf34','debugOverlay':False,
             'riverGadget':'auto','riverBackend':'python','riverAlgorithm':'cfrplus','subminimumAnchor':False,
             'exploit':{'delta':.05},'jamRead':{'jams':1},'postflopTables':{'flop':True,'turn':True},
@@ -98,7 +99,12 @@ def test_health_requires_stack_not_just_build_sha():
                         ('keyFormat','v2'),('debugOverlay',True),('botVersion','v2'),
                         ('policyId','invalid'),('sessionNamespace','legacy'),
                         ('lookupCache',{'budgetBytes':16777217,'accountedBytes':0,'entries':0}),
-                        ('lookupCache',{'budgetBytes':1,'accountedBytes':2,'entries':1})]:
+                        ('lookupCache',{'budgetBytes':1,'accountedBytes':2,'entries':1}),
+                        ('bucketCaches',None),
+                        ('bucketCaches',{'bucketEntries':500000,'riverBucketEntries':20000,'riverBoards':20000}),
+                        ('bucketCaches',{'bucketEntries':20000,'riverBucketEntries':500000,'riverBoards':20000}),
+                        ('bucketCaches',{'bucketEntries':20000,'riverBucketEntries':20000,'riverBoards':100000}),
+                        ('bucketCaches',{'bucketEntries':20000,'riverBucketEntries':20000})]:
         with pytest.raises(ValueError):health.check({**d,field:value},'abc1234')
 
 
@@ -113,6 +119,9 @@ def test_workflow_requires_manual_signoff_and_exact_validated_image():
     assert deploy.index('Require recorded production resource sign-off') < deploy.index('aws-actions/configure-aws-credentials')
     assert 'docker load' in deploy and 'docker push' in deploy and 'docker/build-push-action' not in deploy
     assert 'ALLIN_RELEASE_MANIFEST_SHA256' in deploy
+    # The tested per-worker cache limits are pinned, not left to a stale service value.
+    for key in ('ALLIN_BUCKET_CACHE_ENTRIES','ALLIN_RIVER_BUCKET_ENTRIES','ALLIN_RIVER_CACHE_BOARDS'):
+        assert f'"{key}":"20000"' in deploy
     assert 'ALLIN_REQUIRE_V3_TESTS=1' in validate
     assert 'ALLIN_PARITY_STRICT=1' in validate and 'skipped' in validate
     assert 'target: native-tests' in validate

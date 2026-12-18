@@ -22,6 +22,10 @@ def check(health, commit):
     budget=cache.get('budgetBytes')
     if set(cache) != {'budgetBytes'} or type(budget) is not int or not 0 <= budget <= 16*1024**2:
         raise ValueError('invalid lookup-cache budget or private activity fields')
+    caps=health.get('bucketCaches') or {}
+    if set(caps) != {'bucketEntries','riverBucketEntries','riverBoards'} or any(
+            type(v) is not int or not 0 < v <= 20_000 for v in caps.values()):
+        raise ValueError('bucket-cache limits must be the tested serving caps (<= 20000)')
     if not isinstance(health.get('exploit'),dict) or health['exploit'].get('delta') != .05:
         raise ValueError('v3 exploit tilt must use the validated delta')
     jam=health.get('jamRead')

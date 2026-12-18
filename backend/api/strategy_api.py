@@ -2241,6 +2241,17 @@ def _stores_ok():
         return probe_ok or _STORE_PROBE['strikes'] < _STORE_PROBE_STRIKES_TO_FAIL
 
 
+def _bucket_cache_limits():
+    """The per-worker bucket-cache limits in force (read once at import from the
+    env). Deploy pins them; healthz reports them so a stale larger override in the
+    service config fails verification instead of quietly regrowing memory."""
+    from bot.src.abstractions.card_abstractions import CardAbstraction
+    from bot.src.abstractions import postflop_v2
+    return {"bucketEntries": CardAbstraction._CACHE_CAP,
+            "riverBucketEntries": postflop_v2.PostflopV2._RIVER_CACHE_CAP,
+            "riverBoards": postflop_v2._RIVER_BOARD_CACHE_CAP}
+
+
 def _health_payload():
     if _BLUEPRINT_LOAD_ERROR is not None:
         # Degraded: blueprint failed to load at import. /api/healthz returns 503
@@ -2271,6 +2282,7 @@ def _health_payload():
         "policyId": _SESSION_POLICY_ID,
         "sessionNamespace": 'policy1',
         "lookupCache": lookup_cache_status(),
+        "bucketCaches": _bucket_cache_limits(),
         "postflopTables": _postflop_table_status(),
         "sessionStore": type(getattr(SESSIONS, "store", SESSIONS)).__name__,
         "storesOk": stores_ok,
