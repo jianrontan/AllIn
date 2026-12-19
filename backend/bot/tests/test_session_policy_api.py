@@ -51,3 +51,13 @@ def test_namespaced_rows_restore_only_in_the_same_policy(api,monkeypatch):
     # A raw legacy row under the same opaque browser id still cannot be rebound.
     raw.put('review-session', session.to_dict())
     assert client.get('/api/game/state',query_string=query).status_code == 404
+
+
+def test_postflop_table_status_reads_the_served_abstraction_dir(api,monkeypatch,tmp_path):
+    # v3 ships its baked tables under abstractions/v3/, not the root: healthz
+    # must look where the served blueprint's abstraction lives.
+    (tmp_path/'postflop_table_flop.npz').write_bytes(b'')
+    monkeypatch.setitem(api.BLUEPRINT_SESSION_KW, 'abstraction_dir', str(tmp_path))
+    assert api._postflop_table_status() == {'flop': True, 'turn': False}
+    (tmp_path/'postflop_table_turn.npz').write_bytes(b'')
+    assert api._postflop_table_status() == {'flop': True, 'turn': True}

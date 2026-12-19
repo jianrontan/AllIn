@@ -2194,10 +2194,12 @@ def auth_google():
 # =============================================================================
 
 def _postflop_table_status():
-    """Whether the baked postflop lookup tables are present. If a table is
-    missing, PostflopV2 falls back to slow lazy bucketing -- a misbuilt image
+    """Whether the baked postflop lookup tables are present for the SERVED
+    abstraction (v3 keeps them in abstractions/v3/, v2 in the root). If a table
+    is missing, PostflopV2 falls back to slow lazy bucketing -- a misbuilt image
     signal worth surfacing in the healthcheck."""
-    base = os.path.join(backend_dir, 'bot', 'analysis', 'abstractions')
+    from bot.src.abstractions.abstraction_set import ROOT
+    base = BLUEPRINT_SESSION_KW.get('abstraction_dir') or ROOT
     return {street: os.path.exists(os.path.join(base, f'postflop_table_{street}.npz'))
             for street in ('flop', 'turn')}
 
