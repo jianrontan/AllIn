@@ -408,6 +408,11 @@ secret (Pages:Edit scope). See `docs/private/CICD_SETUP.md` for the one-time IAM
   "Deploy a previous version" → pick the last green tag. DynamoDB state survives (the schema
   is forward-compatible for the changes in v1).
 
+- **Roll back the frontend.** The frontend workflow only publishes the current `main` HEAD, so
+  it cannot redeploy an older commit. Use Cloudflare dashboard → Workers & Pages → `allin` →
+  Deployments → the previous production deployment → "Rollback to this deployment"; or revert
+  the change on `main` and publish through the normal workflow.
+
 ## Post-launch hardening checklist
 
 These were flagged HIGH/MED in pre-launch review but were not blockers. Work through them in
