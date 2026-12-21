@@ -1,4 +1,4 @@
-# v3 blueprint — D1.6B selected; DBR dropped; December deployment fixes implemented; release validation/sign-off pending
+# v3 blueprint — D1.6B selected; DBR dropped; release published; merged for the December 2026 deploy
 
 Branch `rust-core`. Written 2026-11-09 after the BUG-027 investigation.
 Follows [PHASE6_ABSTRACTION_PLAN.md](PHASE6_ABSTRACTION_PLAN.md) (SPR buckets built,

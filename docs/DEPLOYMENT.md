@@ -1,9 +1,9 @@
 # Deployment
 
-> **STATUS: ✅ SHIPPED. Live at https://allin.jianrontan.com as of v1.0.0.**
-> CI/CD is automated via GitHub Actions; everyday deploys are `git push`
-> triggered. The full operational + historical reference is split across
-> the three docs below.
+> **STATUS: ✅ SHIPPED. Live at https://allin.jianrontan.com since v1.0.0; bot v3 from the
+> December 2026 deploy.** CI/CD runs on GitHub Actions: a push or PR validates, and a
+> deploy is a manual, approved "Run workflow" on `main`. The full operational + historical
+> reference is split across the three docs below.
 
 This page is an index. Pick the doc that matches what you're trying to do.
 
@@ -18,22 +18,26 @@ This page is an index. Pick the doc that matches what you're trying to do.
 ## At-a-glance — what's deployed
 
 - **Frontend** — Cloudflare Pages serves the React/Vite SPA at
-  `allin.jianrontan.com`. CI/CD: `.github/workflows/frontend-deploy.yml` runs
-  `wrangler pages deploy` on `git push origin main` (paths under `frontend/`).
+  `allin.jianrontan.com`. CI/CD: `.github/workflows/frontend-deploy.yml` lints and
+  builds on every push/PR, and publishes with `wrangler pages deploy` only on a manual,
+  approved dispatch of main's newest commit. Roll back from the Cloudflare Pages dashboard.
 - **Backend** — Flask + gunicorn in a Docker container on AWS Lightsail
   Containers (Micro, 1 node, `ap-southeast-1`), reachable at
   `api-allin.jianrontan.com` behind Cloudflare's edge (TLS, WAF rate limit on
   `/api/strategy/river-solve`). CI/CD: `.github/workflows/backend-deploy.yml`
-  builds + tests inside the Dockerfile's `test` stage, pushes the `prod`
-  stage to ECR, and rolls a new Lightsail deployment.
+  builds + tests inside the Dockerfile's test stages and health-checks the `prod`
+  image on every push/PR; a manual, approved, resource-gated dispatch pushes that
+  image to ECR, writes the v3 serving env and rolls a new Lightsail deployment.
 - **Persistent state** — DynamoDB with PITR on all four tables (`allin-sessions`
   with TTL, `allin-players`, `allin-global`, `allin-hands`).
 - **Auth** — AWS Cognito User Pool federated to Google IdP (implicit grant,
   no client secret on the public SPA).
-- **Large artifacts** — `blueprint_final.db` (~37 MB) + `postflop_table_*.npz`
-  (~131 MB combined) live as GitHub Release assets on the `assets-v1` tag.
-  CI fetches them at image-build time so they ship inside the image without
-  bloating the git tree.
+- **Large artifacts** — the v3 bundle (`blueprint_final_v3.db` ~419 MB, the v3
+  centroids and baked flop/turn tables, the aggregate population model and jam read,
+  ~531 MB in all) lives as GitHub Release assets on the `assets-v3` tag, pinned by its
+  manifest SHA256 (`ALLIN_V3_MANIFEST_SHA256`). CI fetches and verifies it at
+  image-build time so it ships inside the image without bloating the git tree.
+  (Earlier: `assets-v1`, `assets-v2`.)
 
 ## See also
 
@@ -46,5 +50,5 @@ This page is an index. Pick the doc that matches what you're trying to do.
   Phase-5b/post-launch items.
 - **[../backend/bot/docs/BUG_LOG.md](../backend/bot/docs/BUG_LOG.md)** —
   interesting bugs caught during build + launch.
-- **[RELEASE_NOTES_v1.0.0.md](RELEASE_NOTES_v1.0.0.md)** — the launch
-  announcement copy.
+- **[Release v1.0.0](https://github.com/jianrontan/AllIn/releases/tag/v1.0.0)** — the launch
+  announcement copy (GitHub release notes).

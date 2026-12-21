@@ -1,6 +1,7 @@
 # Deployment Runbook
 
-**Operational reference** for the AllIn v1.0.0 deployment. Captures the
+**Operational reference** for the AllIn deployment (launched as v1.0.0; bot v3 from the
+December 2026 deploy). Captures the
 one-shot launch sequence (preserved for reproducibility + auditing), the
 Cognito + AWS console setup, the env-var contract, post-launch ops
 runbooks, and the post-launch hardening checklist.
@@ -11,14 +12,13 @@ For **day-to-day operations** (rotating IAM keys, upgrading the blueprint,
 diagnosing CI failures, dev workflow) — that's in
 `docs/private/MAINTENANCE.md` (gitignored, author-only).
 
-> **Current rust-core release path (2026-12-17, not deployed).** Backend pushes and
-> pull requests validate only. Production changes require a manual main-branch
-> dispatch with `deploy=true`, the `production` environment's approval rules, and
-> exact commit/manifest resource-test pins. The validated image is promoted rather
-> than rebuilt after approval. The original v1 launch sequence below is historical.
-> Frontend pushes also build/lint only; its separate manual main-branch publish
-> promotes the tested bundle after production approval. This task did not merge, push,
-> publish assets, create cloud resources or deploy either component.
+> **Current release path (v3, 2026-12-22).** Backend pushes and pull requests validate
+> only. Production changes require a manual main-branch dispatch with `deploy=true`, the
+> `production` environment's approval rules, and exact commit/manifest resource-test pins.
+> The validated image is promoted rather than rebuilt after approval. Frontend pushes also
+> build/lint only; its separate manual main-branch publish promotes the tested bundle after
+> production approval. The original v1 launch sequence below is historical. The v3 cutover
+> checklist is under "December 2026 v3 release preparation and remaining gates" below.
 
 ## Environment variables (deploy-relevant)
 
@@ -80,18 +80,17 @@ diagnosing CI failures, dev workflow) — that's in
   hard-coded `_SOLVE_WAIT_SECONDS` in `strategy_api.py`, not an env var), then 503s.
   The solver is anytime CFR, so on a bigger instance raising the live cap to 2 lets two
   concurrent solves both finish (slower) instead of one queueing into a 503.
-- `ALLIN_DBR_BASE_DB` — (branch rust-core, experimental) path to the frozen D snapshot a
+- `ALLIN_DBR_BASE_DB` — (experimental; DBR is not served) path to the frozen D snapshot a
   DBR bot DB was forked from; required for any read of a DBR bot DB. See "DBR checkpoint
   policy completion" below. Ignored for ordinary blueprints.
-- **Phase 6 exploitation + turn-solve (flag-gated, default OFF; the image bakes them off):**
+- **Phase 6 exploitation + turn-solve (flag-gated; the image bakes exploit off, the v3 deploy turns it on):**
   - `ALLIN_EXPLOIT` — `1` swaps the range tracker's opponent model to the fitted human model
     (`HumanModel`; `ALLIN_OPPONENT_MODEL_DIR`, `ALLIN_EXPLOIT_DELTA`=0.05 pre-river tilt budget,
     `ALLIN_EXPLOIT_ALPHA`=10 / `ALLIN_EXPLOIT_ALPHA_POP`=160 shrinkage). **Requires the served
     blueprint + the opponent models to share an abstraction** — on mismatch the guard raises, is
-    caught, and exploit self-disables (stays on the blueprint). Prod serves the 30/24 v2 blueprint
-    (assets-v2 cutover done) and the models were fit on 30/24, so the guard no longer blocks
-    exploit in prod; it stays off only because the flag is unset. On branch rust-core a v3
-    blueprint needs models refit and stamped on its own keys (e.g. D1.6B's `d1600/` models).
+    caught, and exploit self-disables (stays on the blueprint). The v3 deploy sets
+    `ALLIN_EXPLOIT=1` with the release's stamped aggregate population model
+    (`analysis/opponent_models/v3/`), fit on D1.6B's own keys; healthz `exploit` shows it loaded.
   - `ALLIN_EXPLOIT_RECENT_N` — `>0` enables LIVE LAST-N: refit the personal layer from the player's
     most-recent N hands (read from the live recap store — in-memory dev / DynamoDB prod) at session
     start, reflecting CURRENT play. `ALLIN_EXPLOIT_RECENT_REFRESH`=K re-fits every K completed hands
@@ -361,16 +360,19 @@ is `/api/game/new` at 30/min to defeat +EV-counter farming via rotating UUIDs.
 
 ### CI/CD replacement (everyday deploys)
 
-After step 11, everyday deploys are `git push origin main` triggered:
+Since the v3 release work, a push or pull request only **validates**; deploying is a manual
+"Run workflow" on `main` with `deploy` ticked, approved in the `production` environment:
 
-- `.github/workflows/backend-deploy.yml` — runs pytest inside the Dockerfile's `test`
-  stage, builds the `prod` stage, pushes to ECR with the short commit SHA as tag,
-  fetches the existing Lightsail deployment config, swaps the image tag + updates
-  `ALLIN_GIT_SHA` (preserving every other env var), creates a new deployment, polls
-  `currentDeployment.version` until the new one is promoted, then verifies
-  `/api/healthz` reports the new SHA.
-- `.github/workflows/frontend-deploy.yml` — `npm install && npm run build` with the
-  committed `frontend/.env.production` values, then `wrangler pages deploy`.
+- `.github/workflows/backend-deploy.yml` — validate: fetches the pinned `assets-v3` bundle
+  (`ALLIN_V3_MANIFEST_SHA256`), runs the Dockerfile's test stages (pytest, native Rust
+  tests, parity), builds the `prod` image and runs `scripts/check_v3_health.py` against it.
+  Deploy (main only): refuses unless main's HEAD is the dispatched commit and the
+  `ALLIN_V3_RESOURCE_GATE_COMMIT` / `ALLIN_V3_RESOURCE_GATE_MANIFEST_SHA256` variables match
+  it, pushes the exact validated image to ECR, merges the v3 serving env over the current
+  Lightsail deployment (other env vars and secrets are kept), creates the deployment and
+  polls the live `/api/healthz` with the same health checker.
+- `.github/workflows/frontend-deploy.yml` — validate: `npm ci`, lint, build. Deploy (main
+  only, newest commit only): publishes that built bundle with `wrangler pages deploy`.
 
 AWS auth in both flows is OIDC via the IAM role `github-actions-allin-deploy` — no
 long-lived AWS access keys in GitHub Secrets. CF auth uses the `CLOUDFLARE_API_TOKEN`
@@ -384,15 +386,17 @@ secret (Pages:Edit scope). See `docs/private/CICD_SETUP.md` for the one-time IAM
   the old pair). Save. Once Lightsail confirms the deploy is healthy, deactivate the old key
   back in IAM. Delete it after a few days.
 
-- **Upgrade the blueprint.** Rename the new DB to `blueprint_final.db` locally,
-  `gh release upload assets-v1 backend/bot/analysis/blueprints/blueprint_final.db --clobber`,
-  then push a trivial backend change (or `gh workflow run backend-deploy.yml`) to trigger CI.
-  The Dockerfile pulls from the `assets-v1` release on every build, so the new blueprint
-  flows into the next image automatically. **No DB migration is needed** — the blueprint is
-  immutable runtime data baked into the image.
+- **Upgrade the blueprint.** (The v1 flow — `gh release upload assets-v1 ... --clobber` — is
+  retired; never overwrite a published release.) Build a new allowlisted bundle with
+  `prepare_v3_release.py prepare` / `verify` (see "December 2026 v3 release preparation" below), publish it as a
+  NEW release tag, update the Dockerfile/fetch script and health checker for its identity,
+  set `ALLIN_V3_MANIFEST_SHA256` to the new manifest, load-test the merged commit, update the
+  two resource-gate variables, then run the manual deploy. **No DB migration is needed** —
+  the blueprint is immutable runtime data baked into the image.
 
-- **Re-bake postflop tables (centroid change).** Same flow as blueprint upgrade: bake locally,
-  `gh release upload assets-v1 postflop_table_*.npz --clobber`, trigger backend CI.
+- **Re-bake postflop tables (centroid change).** The baked tables are part of the release
+  bundle, so this is the same flow as a blueprint upgrade (and a retrain: a centroid change is
+  an abstraction change).
 
 - **Wipe the leaderboard.** Console → DynamoDB → table → "Delete items" by scanning, OR drop the
   whole table and re-create via `create_table_if_missing()` (PITR-restorable for the next 35d).
@@ -406,7 +410,10 @@ secret (Pages:Edit scope). See `docs/private/CICD_SETUP.md` for the one-time IAM
 
 - **Roll back a bad deploy.** Lightsail console → your container service → Deployments →
   "Deploy a previous version" → pick the last green tag. DynamoDB state survives (the schema
-  is forward-compatible for the changes in v1).
+  is forward-compatible for the changes in v1). Rolling v3 back to v2 restores v2's image and
+  env together; games in progress expire and restart (sessions are policy-namespaced), while
+  completed hands and player totals are untouched. Roll the frontend back too (below) so the
+  v3 announcement isn't shown on a v2 backend.
 
 - **Roll back the frontend.** The frontend workflow only publishes the current `main` HEAD, so
   it cannot redeploy an older commit. Use Cloudflare dashboard → Workers & Pages → `allin` →
@@ -540,16 +547,19 @@ Its standalone DB SHA256 is
 Local API health using this exact bundle passes the intended-stack checker.
 This is not an exact Linux image or production-shaped resource test.
 
-External gates, none performed by this task:
+**v3 cutover checklist (status 2026-12-22).**
 
-1. Review and separately authorize publishing the allowlisted bundle to `assets-v3`;
-   set repository variable `ALLIN_V3_MANIFEST_SHA256` to the reviewed manifest hash.
-   CI deliberately fails before accepting unpinned/unavailable release assets.
+1. ✅ Published to release `assets-v3` on 2026-12-18; a fresh download passes `verify`.
+   Set repository variable `ALLIN_V3_MANIFEST_SHA256` to the manifest hash above **before**
+   the merge PR: CI deliberately fails before accepting unpinned/unavailable release assets.
 2. Validate the actual corrected release image with two workers/four threads,
    multiple active and returning players, warmed caches, overlapping live and
    Explorer solves, DynamoDB Local and frontend play-through. Record memory/latency,
    clamp reasons and the full serving configuration. Old single-player mounted
-   Step G tests cannot certify this policy or the new release image.
+   Step G tests cannot certify this policy or the new release image. (Done on rust-core
+   for the corrected policy: fits the Micro, non-river bot p95 ~1.4 s at a quarter CPU.
+   Re-run on the merged main commit's image, recording the image digest, manifest and
+   effective settings, before step 3.)
 3. Record the exact tested full commit SHA in `ALLIN_V3_RESOURCE_GATE_COMMIT` and
    manifest in `ALLIN_V3_RESOURCE_GATE_MANIFEST_SHA256`. Those must match the
    dispatched source and reviewed assets before the deploy job assumes AWS access.

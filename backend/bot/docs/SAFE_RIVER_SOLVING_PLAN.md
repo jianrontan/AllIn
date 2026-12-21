@@ -1,6 +1,6 @@
 # Safe river subgame solving (Phase 5a) — scope
 
-**Implementation correction, 2026-12-17 (rust-core, not deployed).** The old
+**Implementation correction, 2026-12-17 (rust-core; ships with v3).** The old
 `auto` confidence shortcut skipped its safety comparison. The real default Python
 path, menu A / 275 iterations / 24 seconds, failed a confidently wrong-read fixture:
 villain BR 16.113684 chips versus 13.516050 against projected D. The earlier battery

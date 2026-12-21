@@ -161,8 +161,9 @@ Finer, equity- and texture-driven buckets (the old hand-named buckets are gone):
   `card_abstractions.py`. The fine→coarse collapse happens in
   `cfr/keys.make_info_set_key` for postflop streets. See `CLAUDE.md` for the full
   fine/coarse key contract. (Was 30 fine before the lossless-preflop change.)
-- **Distribution-aware (potential-aware) postflop buckets** — integers; prod v1 = **20 flop /
-  16 turn / 10 river**, v2 = **30 / 24 / 10** (dev-served; assets-v2 cutover pending)
+- **Distribution-aware (potential-aware) postflop buckets** — integers; v1 = **20 flop /
+  16 turn / 10 river**, v2 = **30 / 24 / 10**, the served v3 = **30 / 24 / 20**
+  (`analysis/abstractions/v3/`)
   (`PostflopV2`). Each hand is described by the *distribution* of
   its equity-vs-uniform-range over board runouts (a 30-bin histogram) and clustered by
   Earth Mover's Distance, so hands with equal current equity but different *trajectories*

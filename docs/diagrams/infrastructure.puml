@@ -16,12 +16,12 @@ skinparam rectangle {
 ' gunicorn/Flask/bot image pulled from ECR, four DynamoDB tables for
 ' sessions/players/global/hands, AWS Cognito federated with Google for
 ' sign-in, and a GitHub Actions CI/CD pipeline (OIDC → IAM role) that
-' builds + pushes the container image and redeploys Lightsail on every
-' push to main. For code-level architecture (modules, classes, training
+' validates on every push/PR and, on a manual approved dispatch of main,
+' pushes the validated image and redeploys Lightsail. For code-level architecture (modules, classes, training
 ' / inference flows) see system_architecture.puml and class_diagram.puml.
 ' =====================================================================
 
-title AllIn v1.0.0 — deployed infrastructure
+title AllIn — deployed infrastructure (v1.0.0 launch; bot v3 from Dec 2026)
 
 actor "User\n(browser)" as User
 
@@ -89,7 +89,7 @@ cloud "GitHub" as GH {
     component "frontend-deploy.yml" as WfFrontend
   }
   artifact "Release v1.0.0\n(notes only)" as RelV1 <<artifact>>
-  artifact "Release assets-v1\nblueprint_final.db +\npostflop_table_flop.npz +\npostflop_table_turn.npz" as RelAssets <<artifact>>
+  artifact "Release assets-v3\nblueprint_final_v3.db +\nv3 centroids + baked tables +\naggregate models (manifest-pinned)" as RelAssets <<artifact>>
 }
 
 ' =====================================================================
@@ -137,7 +137,7 @@ Repo --> GHA : trigger workflows
 
 ' Backend pipeline
 WfBackend --> RoleGHA : OIDC assume
-RoleGHA --> RelAssets : fetch release assets-v1
+RoleGHA --> RelAssets : fetch + verify release assets-v3
 WfBackend --> Image : docker build
 WfBackend --> ECR : docker push
 WfBackend --> Lightsail : create-container-service-deployment

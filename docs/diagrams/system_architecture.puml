@@ -69,7 +69,7 @@ package "Training (cfr/)  - offline" {
 }
 
 package "Abstractions (abstractions/)" {
-  [CardAbstraction\npreflop pf_0..29 / PostflopV2]
+  [CardAbstraction\npreflop pf_0..168 / PostflopV2]
   [sizing.py\n(single source of truth)]
 }
 
@@ -129,19 +129,19 @@ database "blueprint_<ts>.db\n(SQLite, WAL)" as BP #LightYellow
 [RiverSubgameSolver] ..|> [BotStrategy\nBlueprintStrategy\nConfidenceAwareStrategy] : drop-in (river)
 [RiverSubgameSolver] --> [RiverTree]
 [RiverSubgameSolver] --> [RiverCFR]
-[RangeTracker] --> [CardAbstraction\npreflop pf_0..29 / PostflopV2]
+[RangeTracker] --> [CardAbstraction\npreflop pf_0..168 / PostflopV2]
 
 ' ---- Shared abstractions / keys ----
-[GameAdapter] --> [CardAbstraction\npreflop pf_0..29 / PostflopV2]
+[GameAdapter] --> [CardAbstraction\npreflop pf_0..168 / PostflopV2]
 [GameAdapter] --> [keys.make_info_set_key\naction_char]
 [PokerGame] --> [sizing.py\n(single source of truth)]
-[CardAbstraction\npreflop pf_0..29 / PostflopV2] --> [sizing.py\n(single source of truth)]
+[CardAbstraction\npreflop pf_0..168 / PostflopV2] --> [sizing.py\n(single source of truth)]
 
 ' ---- Training write path ----
 [BlueprintTrainer] --> [PokerGame] : simulate hands
 [BlueprintTrainer] --> [InformationSet] : update regrets (CFR+)
 [BlueprintTrainer] --> [keys.make_info_set_key\naction_char]
-[BlueprintTrainer] --> [CardAbstraction\npreflop pf_0..29 / PostflopV2]
+[BlueprintTrainer] --> [CardAbstraction\npreflop pf_0..168 / PostflopV2]
 [ParallelTrainer] --> [BlueprintTrainer] : worker pool + regret merge
 [BlueprintTrainer] --> DB : save_checkpoint() (incremental, resumable)
 

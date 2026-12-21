@@ -6,16 +6,20 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 AllIn is a heads-up Texas Hold'em poker AI using Monte Carlo CFR+ (Counterfactual Regret Minimization). The trained blueprint strategy lives in a SQLite database under `backend/bot/analysis/blueprints/`, is served by a Flask API, and powers two React frontend features: a strategy explorer and an interactive game against the bot.
 
-**Production status: live at https://allin.jianrontan.com as of v1.0.0.** Backend runs on AWS Lightsail Containers (Flask + gunicorn), frontend on Cloudflare Pages, state in DynamoDB (sessions, players, leaderboard, hand recaps), auth via Cognito + Google IdP, edge via Cloudflare (DNS, CDN, WAF rate limiting). CI/CD via GitHub Actions (`.github/workflows/backend-deploy.yml` + `frontend-deploy.yml`); the blueprint DB + postflop tables ship as GitHub Release assets (release `assets-v2`).
-The SERVED blueprint is `blueprint_final_v2.db` (30/24/10 buckets, 194,617 info sets,
-52.5M iterations, alpha=1.5, gamma=1.0) — confirm live via `/api/healthz`, which reports
-the blueprint name + iteration count.
+**Production status: live at https://allin.jianrontan.com as of v1.0.0.** Backend runs on AWS Lightsail Containers (Flask + gunicorn), frontend on Cloudflare Pages, state in DynamoDB (sessions, players, leaderboard, hand recaps), auth via Cognito + Google IdP, edge via Cloudflare (DNS, CDN, WAF rate limiting). CI/CD via GitHub Actions (`.github/workflows/backend-deploy.yml` + `frontend-deploy.yml`); the blueprint DB, v3 card tables and aggregate human models ship as GitHub Release assets
+(release `assets-v3`, pinned by its manifest SHA256; v2's were `assets-v2`).
+The SERVED blueprint from the December 2026 deploy is `blueprint_final_v3.db` ("D1.6B":
+1.6B iterations from the Rust trainer, 1,449,618 info sets, `spr5a` keys, `capped_pj` menu,
+v3 card abstraction 169/10 preflop + 30/24/20 postflop, alpha=1.5, gamma=1.0), with the
+river solver, exploit read, jam read and tilt on top (bot version `v3`). The previous one
+was `blueprint_final_v2.db` (30/24/10, 194,617 info sets, 52.5M iterations). Confirm live via
+`/api/healthz`, which reports the blueprint name, iteration count, bot version and key format.
 
 ### Storage: JSON → SQLite
 
 The blueprint was originally exported as a single `analysis/blueprint.json` file, imported directly into the frontend bundle at build time. That was replaced with SQLite (`analysis/blueprints/blueprint_<timestamp>.db`) because:
 
-- The blueprint grew to ~195k info sets (194,617 in the served `blueprint_final_v2.db`; the older v1 `blueprint_final.db` has 128,177); bundling the JSON bloated the Vite build and shipped the whole strategy to every visitor.
+- The blueprint grew to ~1.45M info sets (1,449,618 in the served `blueprint_final_v3.db`; v2 has 194,617, v1 `blueprint_final.db` 128,177); bundling the JSON bloated the Vite build and shipped the whole strategy to every visitor.
 - SQLite supports **incremental checkpointing and resume** during long training runs (`BlueprintDB.save_batch` / `load_all_to_memory`).
 - WAL mode + read-only connections let the API and bot **read a blueprint while training is still writing** a separate run.
 
@@ -129,12 +133,16 @@ python tests/run_evaluation.py --samples 1000
 python tests/run_evaluation.py --db analysis/blueprints/blueprint_20260518_160906.db
 ```
 
-### Branch rust-core (Rust core + v3 blueprint work; not on main yet)
+### Rust core + v3 (built on branch rust-core, merged to main for the December 2026 v3 deploy)
 Plans and progress logs: `docs/RUST_CORE_PLAN.md`, `docs/PHASE6_ABSTRACTION_PLAN.md`,
 `docs/V3_BLUEPRINT_PLAN.md` — read the relevant one first.
-- **Status (2026-12-17):** D1.6B (`spr5a`, `capped_pj`, v3 cards) is the v3 base.
-  DBR failed held-out gain/cost gates and is dropped; pruning E is dropped. The intended
+- **Status (2026-12-22):** D1.6B (`spr5a`, `capped_pj`, v3 cards) is the v3 blueprint.
+  DBR failed held-out gain/cost gates and is dropped; pruning E is dropped. The served
   stack is D + Python/CFR+ river menu A + `auto` + aggregate human read/jam read/tilt.
+  Release `assets-v3` is published (manifest `54a5ba1b…`). The corrected strength check
+  passes (human layers +61 ± 33 mbb/hand, full stack +21 ± 41 vs D alone) and the
+  quarter-CPU load test fits the Micro (non-river bot p95 ~1.4 s). The deploy is gated on a
+  load test of the merged main commit and the resource-gate repo variables (runbook).
   The December deployment review found and fixed a mid-hand `botRead` leak, trusted-read
   safety bypass, lookup-cache fan-out, cross-policy session restore, Explorer normalization/
   duplicate bucketing, and evaluation river/jam-cap issues. `auto` now checks both exploit
@@ -144,11 +152,9 @@ Plans and progress logs: `docs/RUST_CORE_PLAN.md`, `docs/PHASE6_ABSTRACTION_PLAN
   API session/lock keys are policy-namespaced and payloads enveloped, so incompatible
   cutover/rollback hands expire instead of mixing policies. In-progress hands are not
   forfeited or scored on expiration; completed-hand/player stores remain separate.
-  Old Step F results/Step G timings describe the old `auto` policy. Corrected production-
-  image, two-worker/multi-user latency/memory and bounded strength checks remain required.
-  The local allowlisted bundle is prepared, but release upload, repository pins and
-  production approval remain external gates. Backend/frontend pushes validate only; deploy is manual,
-  main-only, protected-environment and resource-pin gated. Nothing has been deployed.
+  Old Step F results/Step G timings describe the old `auto` policy; the corrected strength
+  check and Step G re-measure above replace them. Backend/frontend pushes validate only;
+  deploy is manual, main-only, protected-environment and resource-pin gated.
   See `docs/V3_BLUEPRINT_PLAN.md` December review follow-up and the deployment runbook.
 - **DBR (V3.13):** `backend/bot/scripts/export_dbr_counts.py` (anonymous fit/holdout counts)
   and `backend/bot/scripts/train_dbr.py` (two-role fork from a frozen D snapshot, paired
@@ -256,6 +262,14 @@ The system revolves around a string key that uniquely identifies a poker situati
 - **Postflop**: `{coarseClass}_{strength}_{position}_{street}_{pattern}` — `startBucket` is the **coarse** 10-class id (`make_info_set_key` collapses the fine bucket; a postflop key never carries a fine id, so `coarseClass` ∈ pf_0..pf_9).
   Example: `pf_9_5_ip_turn_m` (coarse preflop class 9 → strength bucket 5, in position, turn, opponent bet medium)
 
+- **v3 (`spr5a`, the served format)**: postflop keys add the street-start SPR bucket `r0..r4`
+  (edges 2/5/12/40) on every postflop street, and flop/turn add `t<tags>` = the last aggressor
+  on each earlier street (`n` none, `i` in position, `o` out of position; turn lists the flop's
+  then preflop's). `{coarseClass}_{strength}_{position}_{street}_r{spr}_t{tags}_{pattern}` on
+  flop/turn, `..._river_r{spr}_{pattern}` on the river. Example: `pf_0_0_ip_turn_r0_tii_k`.
+  Preflop keys are unchanged. A blueprint stamps its `key_format` (`v2` / `spr5` / `spr5a`) and
+  every reader builds keys in that format (`cfr/keys.py`).
+
 - `position`: `ip` (button/SB, acts last postflop) or `oop` (BB).
 - `pattern`: betting actions **on the current street only** (resets each street). Characters: `k`=check, `c`=call, `f`=fold, `s`=small bet/raise, `m`=medium, `l`=large, `o`=overbet (1.5x pot, postflop only), `2`=overbet2 (2.0x pot, postflop only, capped menu), `x`=xlarge open (5 BB, preflop open only), `a`=all-in. (Single source of truth: `cfr/keys.py:ACTION_CHARS`.)
 
@@ -267,7 +281,7 @@ Earlier versions used a handful of named buckets (`premium_pair`, `monster`, etc
   - **Fine (169, LOSSLESS)** — `pf_0` (weakest) … `pf_168` (strongest), **one fine bucket per canonical preflop hand** (perfect preflop resolution — preflop is only 169 hands, so sharp play is cheap). Used in **preflop keys only**. `preflop_bucket()` returns this; `NUM_PREFLOP_BUCKETS = 169`. (Was 30 before the lossless-preflop change.)
   - **Coarse (10)** — class `0` … `9`. The preflop-hand summary carried into **postflop keys** as `startBucket`. `preflop_class()` returns it; `NUM_PREFLOP_COARSE = 10`. The fine→coarse collapse happens **inside `cfr/keys.make_info_set_key` for postflop streets** (via `card_abstractions.FINE_TO_COARSE`), so every caller just passes the fine bucket and a postflop key *cannot* carry a fine id. Because preflop is **lossless** (exactly one hand per fine bucket), each fine bucket's coarse class is a singleton, so the collapse is exact *by construction* — an assertion enforces it (and it no longer relies on the old 30 = 3×10 nesting).
   - **Why:** `startBucket` multiplies the entire postflop info-set count. Carrying coarse (10) instead of fine (40 in the prior scheme) cuts postflop card-space ~3.7× while letting the flop strength buckets get *finer* (see below). The blueprint stays coarse on the river because the Phase-4 solver refines it there anyway. (Replaced an earlier single-bucket scheme — 15 then 40 — where one bucket did both jobs.)
-- **Distribution-aware (potential-aware) postflop buckets** — the per-street K is whatever the loaded centroids define: **30 / 24 / 10** in the **currently-served v2** blueprint (the assets-v2 prod cutover is DONE), **20 / 16 / 10** in the older **v1** (the per-street K is set by `scripts/compute_postflop_buckets.py --buckets` / `train_on_cloud.sh:FLOP_BUCKETS,TURN_BUCKETS`, baked into the centroids — a K change is an abstraction change → re-fit + re-bake + retrain) (`PostflopV2`). Each hand is described by the *distribution* of its equity-vs-uniform-range over board runouts (a histogram), and clustered by Earth Mover's Distance. This separates hands with equal current equity but different *trajectories* (a static made hand vs a polarized draw) — which the old single-axis scheme merged. Pipeline: `scripts/compute_postflop_buckets.py` fits centroids (`analysis/abstractions/postflop_centroids_*.npz`); `scripts/bake_postflop_table.py` bakes a canonical-situation→bucket lookup table (`analysis/abstractions/postflop_table_{flop,turn}.npz`) via suit isomorphism (`src/abstractions/canonical.py`); river is computed at runtime (1-D equity vs a uniform range → spike histogram → nearest river centroid). The expensive per-board equity pass (`board_winrates`, ranks all 1081 hands on a board) is memoized on the **canonical (suit-isomorphic) board** in a process-global LRU cache (`postflop_v2._RIVER_BOARD_CACHE`, `OrderedDict`; cap `ALLIN_RIVER_CACHE_BOARDS`, default 100k ≈ 0.26GB/proc) — only 134,459 canonical 5-card boards exist vs ~2.6M concrete (19.3×), so over a long run `board_winrates` runs ~134k times total (≈1.63× faster training; module-global so it survives across parallel worker rounds; a cap below 134,459 degrades gracefully via LRU instead of thrashing). Equity is stored as an exact `uint16` numerator, so the cache is bit-identical to the uncached path (no bucket drift). **This replaced the old 8-bucket `BoardTextureEvaluator` heuristic — blueprints must be (re)trained under it; v1 blueprints are incompatible.**
+- **Distribution-aware (potential-aware) postflop buckets** — the per-street K is whatever the loaded centroids define: **30 / 24 / 20** in the **served v3** abstraction (`analysis/abstractions/v3/`, exhaustive flop bake), **30 / 24 / 10** in **v2** (the root `analysis/abstractions/`), **20 / 16 / 10** in the older **v1** (the per-street K is set by `scripts/compute_postflop_buckets.py --buckets` / `train_on_cloud.sh:FLOP_BUCKETS,TURN_BUCKETS`, baked into the centroids — a K change is an abstraction change → re-fit + re-bake + retrain) (`PostflopV2`). Each hand is described by the *distribution* of its equity-vs-uniform-range over board runouts (a histogram), and clustered by Earth Mover's Distance. This separates hands with equal current equity but different *trajectories* (a static made hand vs a polarized draw) — which the old single-axis scheme merged. Pipeline: `scripts/compute_postflop_buckets.py` fits centroids (`analysis/abstractions/postflop_centroids_*.npz`); `scripts/bake_postflop_table.py` bakes a canonical-situation→bucket lookup table (`analysis/abstractions/postflop_table_{flop,turn}.npz`) via suit isomorphism (`src/abstractions/canonical.py`); river is computed at runtime (1-D equity vs a uniform range → spike histogram → nearest river centroid). The expensive per-board equity pass (`board_winrates`, ranks all 1081 hands on a board) is memoized on the **canonical (suit-isomorphic) board** in a process-global LRU cache (`postflop_v2._RIVER_BOARD_CACHE`, `OrderedDict`; cap `ALLIN_RIVER_CACHE_BOARDS`, default 100k ≈ 0.26GB/proc) — only 134,459 canonical 5-card boards exist vs ~2.6M concrete (19.3×), so over a long run `board_winrates` runs ~134k times total (≈1.63× faster training; module-global so it survives across parallel worker rounds; a cap below 134,459 degrades gracefully via LRU instead of thrashing). Equity is stored as an exact `uint16` numerator, so the cache is bit-identical to the uncached path (no bucket drift). **This replaced the old 8-bucket `BoardTextureEvaluator` heuristic — blueprints must be (re)trained under it; v1 blueprints are incompatible.**
   - **Committed vs regenerated:** the small **centroids** (`postflop_centroids_*.npz`) are the real inputs and are committed to git. The large **baked tables** (`postflop_table_*.npz` — turn is ~126MB) are **git-ignored** (`.gitignore`) and regenerated from the centroids by running `python scripts/bake_postflop_table.py --street {flop,turn}` from `backend/bot/`. A fresh clone must re-bake before training/inference, or `PostflopV2` falls back to slow per-situation lazy bucketing (it warns once). The **river table is intentionally not baked** (~90M canonical situations → impractical size); river always uses the cached runtime path.
   - **Stale-table guard:** each baked table is stamped with a hash of the centroids it was built from (+ K, bins) via `postflop_features.centroid_hash`; `PostflopV2._verify_stamp` checks it on load — a mismatch (centroids regenerated without re-baking) is a hard error, a legacy stamp-less table warns and proceeds. So you can't silently train/infer on a stale table.
 
@@ -285,11 +299,11 @@ size is an **abstraction change → retrain required** (existing blueprints beco
   engine is built through `sizing.game_kwargs(menu_mode)`):
   - `control`: postflop `small`=0.33x, `medium`=0.66x, `large`=1.0x, `overbet`=1.5x pot (a raise is
     a fraction of the pot-after-call) + a voluntary all-in anywhere.
-  - `capped` (the SERVED v2 blueprint): the same plus `overbet2`=2.0x (char `2`), and NO voluntary
+  - `capped` (the v2 blueprint): the same plus `overbet2`=2.0x (char `2`), and NO voluntary
     all-in — an all-in only emerges when a sized bet clamps to the stack.
   - `capped_no2`: `capped` without `overbet2`.
-  - `capped_pj` (v3, branch rust-core): `capped` plus a 5-bet jam at the preflop raise cap (facing
-    a 4-bet: fold / call / all-in). Served since V3.6 (`SERVING_MENU_MODES`; live 5-bets at the
+  - `capped_pj` (the served v3 blueprint): `capped` plus a 5-bet jam at the preflop raise cap (facing
+    a 4-bet: fold / call / all-in). Servable since V3.6 (`SERVING_MENU_MODES`; live 5-bets at the
     cap map onto the trained jam, `GameSession._cap_node_actions`).
 - **Preflop open** (first-in raise): BB-anchored ladder — `small`=2BB, `medium`=2.5BB,
   `large`=3.5BB, `xlarge`=5BB. Small opens are GTO-optimal in heads-up; the `xlarge` tier
@@ -347,8 +361,8 @@ Transport-agnostic engine for playing against the bot — **no Flask imports**, 
 ### Frontend (`frontend/src/`)
 
 - `api.js` — single API client module. Base URL is env-driven (`VITE_API_BASE`).
-- `pages/Home.jsx` — landing page: the `EvCounter` "+EV" card + the `Leaderboard`, both driven by ONE shared bot-version dropdown (`VersionFilter`), so they always show the same All/v1/v2 cut.
-  - `components/EvCounter.jsx` — the "Bot vs humans" +EV card (All/v1/v2). One shared `/api/stats` poll across all mounted instances.
+- `pages/Home.jsx` — landing page: the `EvCounter` "+EV" card + the `Leaderboard`, both driven by ONE shared bot-version dropdown (`VersionFilter`), so they always show the same All/v1/v2/v3 cut (the versions listed come from the recorded hands).
+  - `components/EvCounter.jsx` — the "Bot vs humans" +EV card (All/v1/v2/v3). One shared `/api/stats` poll across all mounted instances.
   - `components/Leaderboard.jsx` — paginated ranked board (Signed-in / All players toggle, "Find me", own-row glow), version-filtered.
   - `components/VersionFilter.jsx` — the shared bot-version dropdown.
   - `components/Announcements.jsx` + `AnnouncementModal.jsx` + `announcements.jsx` — the "What's new" megaphone modal (provider mounted in `App.jsx`; auto-pops on Home for an unseen post, reopenable from the header button on every page). Post copy lives in `announcements.jsx` (newest-first).
@@ -375,20 +389,20 @@ Game:
 
 Leaderboard / accounts:
 - `GET /api/stats` — global +EV counter PLUS `byVersion` (per-bot-version recap breakdown: `{v: {hands, humanNetBB}}`). Counter cached 5s; `byVersion` from a background-refreshed scan (`{}` until the first scan); polled by the client adaptively (~8s until `byVersion` is ready, then 60s).
-- `GET /api/leaderboard?version=&min_hands=&accounts_only=&offset=&n=&you=` — paginated ranked board built from the per-hand RECAP aggregate. `version` = `all` (default; sums across versions) | `v1` | `v2`; `you` marks the caller's own row. Returns `{players, total, yourRank, versions}` (10s cache; 'all' falls back to the durable PlayerStore board until the scan lands).
+- `GET /api/leaderboard?version=&min_hands=&accounts_only=&offset=&n=&you=` — paginated ranked board built from the per-hand RECAP aggregate. `version` = `all` (default; sums across versions) | `v1` | `v2` | `v3`; `you` marks the caller's own row. Returns `{players, total, yourRank, versions}` (10s cache; 'all' falls back to the durable PlayerStore board until the scan lands).
 - `GET /api/me?playerId=` — caller's own curated row (lifetime hands + netBB + bb/100) from the durable PlayerStore counter, so the "You" header updates LIVE per hand (in prod the counter == the recap leaderboard; the board lags ~120s behind your live total). Never 500s on a store fault; public-by-UUID by design, returns 0-state for unknown ids.
 - `POST /api/player` — set the caller's unique username; rate-limited (10/min/player + 30/min/IP → 429).
 - `POST /api/auth/google` — verify a Cognito Google ID token, resolve the canonical account; rate-limited (20/min/IP → 429); generic 401 on bad token (reason logged server-side).
 
-Health: `GET /api/test` (alias `GET /api/healthz`) — returns 200 with `{status:"ok", blueprint, iterations, dbrPolicy, postflopTables, sessionStore, storesOk, debugOverlay, riverGadget, riverBackend, riverAlgorithm, riverMenu, subminimumAnchor, purify, exploit, jamRead, commit}` when healthy (`exploit` = `{players, delta}` when a human model is loaded (`ALLIN_EXPLOIT=1`), else `false`; `jamRead` = `{jams}` when a jam read is loaded, else `false`; `dbrPolicy` = the DBR empty-average completion rule + frozen base hash for a DBR bot, else null; field names from `_health_payload` in `strategy_api.py`); **503 with `{status:"degraded", error}`** when the blueprint failed to load at import (a `before_request` guard then 503s every other endpoint while degraded), and also 503 `degraded` (with `storesOk: false`) when the player store has failed its consecutive probes.
+Health: `GET /api/test` (alias `GET /api/healthz`) — returns 200 with `{status:"ok", blueprint, iterations, dbrPolicy, botVersion, keyFormat, menuMode, abstraction, abstractionId, policyId, sessionNamespace, lookupCache, bucketCaches, postflopTables, sessionStore, storesOk, debugOverlay, riverGadget, riverBackend, riverAlgorithm, riverMenu, subminimumAnchor, purify, exploit, jamRead, commit}` when healthy (the deploy's `scripts/check_v3_health.py` checks these against the intended v3 stack) (`exploit` = `{players, delta}` when a human model is loaded (`ALLIN_EXPLOIT=1`), else `false`; `jamRead` = `{jams}` when a jam read is loaded, else `false`; `dbrPolicy` = the DBR empty-average completion rule + frozen base hash for a DBR bot, else null; field names from `_health_payload` in `strategy_api.py`); **503 with `{status:"degraded", error}`** when the blueprint failed to load at import (a `before_request` guard then 503s every other endpoint while degraded), and also 503 `degraded` (with `storesOk: false`) when the player store has failed its consecutive probes.
 
 ### Environment Variables
 
 The full, authoritative list is in [docs/DEPLOYMENT_RUNBOOK.md](docs/DEPLOYMENT_RUNBOOK.md) ("Environment variables"). The essentials:
 - `ALLIN_BLUEPRINT_DB` — explicit path to the blueprint DB (overrides auto-resolution).
 - `ALLIN_BLUEPRINT_SOURCE` — `local` (default) | `s3`; `ALLIN_BLUEPRINT_S3_URI` paired with the latter.
-- `ALLIN_DBR_BASE_DB` — (branch rust-core, V3.13) path to the exact frozen D snapshot a DBR bot DB was forked from. Required for ANY read of a DBR bot DB (serving, `h2h_eval.py`, LBR/BR), else the read fails (the API 503s). Ignored for ordinary blueprints. See the runbook's DBR section.
-- `ALLIN_BOT_VERSION` — explicit bot-version tag (e.g. `v1`/`v2`) stamped on every hand recap AND keyed into the LIVE global per-version counters that drive the +EV card's v1/v2 numbers (`GlobalStats` `vh_<v>`/`vn_<v>`). **When unset, the version bucket is derived from the blueprint NAME (v1/v2) — never the build SHA** (a SHA would mint unbounded per-version counters on the global row → a 400KB-item leak, and mis-bucket the card). Set it coarse (`v1`/`v2`) per deploy. The build SHA stays in `ALLIN_GIT_SHA`/healthz for forensics.
+- `ALLIN_DBR_BASE_DB` — (V3.13, experimental; DBR is not served) path to the exact frozen D snapshot a DBR bot DB was forked from. Required for ANY read of a DBR bot DB (serving, `h2h_eval.py`, LBR/BR), else the read fails (the API 503s). Ignored for ordinary blueprints. See the runbook's DBR section.
+- `ALLIN_BOT_VERSION` — explicit bot-version tag (e.g. `v1`/`v2`/`v3`) stamped on every hand recap AND keyed into the LIVE global per-version counters that drive the +EV card's per-version numbers (`GlobalStats` `vh_<v>`/`vn_<v>`). **When unset, the version bucket is derived from the blueprint NAME — never the build SHA** (a SHA would mint unbounded per-version counters on the global row → a 400KB-item leak, and mis-bucket the card). Set it coarse per deploy (the image and the v3 deploy set `v3`). The build SHA stays in `ALLIN_GIT_SHA`/healthz for forensics.
 - `ALLIN_CORS_ORIGINS` — comma-separated allowed CORS origins (defaults to `localhost:5173`/`5174`).
 - `ALLIN_SESSION_STORE` / `ALLIN_STORE_BACKEND` — `memory` (default) | `dynamodb` for sessions / leaderboard stores. Entrypoint picks 1 worker if either is memory, 2 if both DynamoDB.
 - `ALLIN_DYNAMODB_TABLE` / `ALLIN_PLAYERS_TABLE` / `ALLIN_GLOBAL_TABLE` / `ALLIN_HANDS_TABLE` — table names.
@@ -398,8 +412,9 @@ The full, authoritative list is in [docs/DEPLOYMENT_RUNBOOK.md](docs/DEPLOYMENT_
 - `ALLIN_DEBUG_OVERLAY` — `1` exposes the bot-bucket debug overlay. **Code default is `1` (ON for dev / local Docker); MUST set `0` in Lightsail env to hide the live bot's bucket mid-hand.**
 - `ALLIN_LOG_LEVEL` (INFO) / `ALLIN_GIT_SHA` (build commit, surfaced in healthz).
 - `ALLIN_BLUEPRINT_CACHE_DIR` — where S3 source caches the downloaded blueprint (default OS tempdir; set to a stable mount in containers).
-- `ALLIN_RIVER_CACHE_BOARDS` — `PostflopV2` river board LRU cap (default 100k).
-- **Phase 6 exploitation + turn-solve (flag-gated, default OFF — image ships them off):**
+- `ALLIN_RIVER_CACHE_BOARDS` — `PostflopV2` river board LRU cap (code default 100k for training; the image and deploy set 20000).
+- `ALLIN_BUCKET_CACHE_ENTRIES` / `ALLIN_RIVER_BUCKET_ENTRIES` — card-bucket memo caps; the image and deploy pin 20000 (BUG-045) and healthz `bucketCaches` reports them. `ALLIN_LOOKUP_CACHE_BYTES` (16 MiB) — the shared budget for blueprint lookup memos (not an RSS cap).
+- **Phase 6 exploitation + turn-solve (flag-gated; the image ships exploit OFF, the v3 deploy sets `ALLIN_EXPLOIT=1` with the release's aggregate population model and jam read):**
   - `ALLIN_EXPLOIT` — `1` swaps the range tracker's opponent model from the blueprint to the fitted
     per-player/population HUMAN model (`HumanModel`, `ALLIN_OPPONENT_MODEL_DIR`); turn/river then solve
     range-vs-range vs the human read, pre-river applies the bounded value-aware tilt. **Requires the
@@ -427,7 +442,7 @@ The full, authoritative list is in [docs/DEPLOYMENT_RUNBOOK.md](docs/DEPLOYMENT_
   - `ALLIN_GADGET_ANCHOR` — safe-gadget anchor for the river solve: `auto` (default, ≤blueprint) |
     `belief` (max exploit, NO safety floor — local testing only) | `blueprint` | `confidence`. Invalid →
     warns + falls back to `auto`. Surfaced in healthz `riverGadget`.
-  - `ALLIN_JAM_READ` — (branch rust-core, V3.11) path to a fitted jam read; the facing-jam guard
+  - `ALLIN_JAM_READ` — (V3.11) path to a fitted jam read (the v3 image points it at the release's `jam_read.json`); the facing-jam guard
     judges flop/turn jams against it in both A/B arms. Unset = off; a stamp mismatch is logged
     and left off. Surfaced in healthz `jamRead`.
   - `ALLIN_MMAP_POSTFLOP` — `1` extracts the baked `.npz` table members to `.npy` and memory-maps them
@@ -467,7 +482,7 @@ UI the user never asked to change. Do not repeat that.
 ## Key Constraints
 
 - The Flask API **must** be started from `backend/api/` — it uses `sys.path.insert(0, backend_dir)` so imports like `from bot.src.bot.game_adapter import GameAdapter` resolve correctly.
-- The active blueprint is resolved by `src/config.py:resolve_blueprint_path()`: whatever `ALLIN_BLUEPRINT_DB` points at (used as-is; a relative path resolves against the working directory), else the `analysis/blueprints/blueprint_*.db` with the highest `total_iterations` among the SERVABLE ones — a known key format, an abstraction whose directory exists and a serving menu mode (on branch rust-core v3 blueprints qualify; the Rust trainer writes to `analysis/blueprints_rs/`, which is never searched). There is no `blueprint.json`/`blueprint.db` to maintain by hand.
+- The active blueprint is resolved by `src/config.py:resolve_blueprint_path()`: whatever `ALLIN_BLUEPRINT_DB` points at (used as-is; a relative path resolves against the working directory), else the `analysis/blueprints/blueprint_*.db` with the highest `total_iterations` among the SERVABLE ones — a known key format, an abstraction whose directory exists and a serving menu mode (v3 blueprints qualify; the Rust trainer writes to `analysis/blueprints_rs/`, which is never searched). There is no `blueprint.json`/`blueprint.db` to maintain by hand.
 - Inference always opens the DB with `read_only=True`; only training opens it read/write.
 - Each hand of `GameSession` starts both players at `STARTING_STACK` (the blueprint assumes ~200 effective). Cross-hand profit/loss is tracked separately in `human_net`.
 - Stakes: `STARTING_STACK = 200` chips with SB=1 / BB=2, i.e. **100 BB effective stacks** — standard heads-up depth. Starting pot is always 3 chips. Pot math is in chips throughout the backend; the frontend displays everything in BB (chips ÷ 2).
@@ -498,7 +513,7 @@ as input, so the range tracker has to exist before the solver.
   snapshot. Tests: `tests/test_custom_betting.py`.
 - **Phase 2 — Potential-aware postflop buckets** ✅ done. The distribution-aware abstraction:
   decoupled preflop (now lossless 169-fine/10-coarse) + EMD-clustered postflop buckets
-  (`PostflopV2`): **30/24/10** in the served v2 blueprint (assets-v2 cutover DONE), **20/16/10**
+  (`PostflopV2`): **30/24/20** in the served v3 abstraction, **30/24/10** in v2, **20/16/10**
   in the older v1. Replaced the old 8-bucket heuristic.
 - **Phase 3 — Hand-level Bayesian range tracker** ✅ done. Hand-level (not bucket-level) range
   (`game/range_tracker.py`), hooked into `GameSession` JSON state, with a confidence score that
@@ -530,8 +545,8 @@ as input, so the range tracker has to exist before the solver.
   predicts the *river solver's* continuation values as the leaf — NOT the blueprint leaf (proven dead, see
   Phase 4). Expensive (GPU-scale data + training); deferred. The blueprint-CFV machinery still serves the
   river safe-gadget opt-out (5a), just not as a turn leaf.
-- **Phase 6 — Opponent EXPLOITATION** ⏳ built + SERVABLE behind flags (default OFF), validated locally,
-  not yet live. Swaps the range tracker's opponent model from the blueprint ("opponent = GTO") to a
+- **Phase 6 — Opponent EXPLOITATION** ✅ served with v3 (`ALLIN_EXPLOIT=1` in the v3 deploy; models
+  re-fit and stamped on D1.6B's keys; plus the V3.11 jam read). Swaps the range tracker's opponent model from the blueprint ("opponent = GTO") to a
   fitted per-player/population HUMAN model (`src/exploitation/opponent_model.py`, hierarchical
   empirical-Bayes backoff blueprint→strength×pos×street→+facing→full key) so turn/river solve
   range-vs-range vs the human read and pre-river applies a bounded **value-aware tilt**
@@ -543,8 +558,9 @@ as input, so the range tracker has to exist before the solver.
   (`measure_exploit.py`): direction positive vs a known player, magnitude noisy; **live A/B is the EV
   oracle** (net-new). NEXT (planned, 3-agent-reviewed): recency-weighted personal model + auto-refresh —
   see [docs/EXPLOITATION_PLAN.md](backend/bot/docs/EXPLOITATION_PLAN.md) v2→v3 (lean on EB shrinkage +
-  live last-N over a hard gate + batch; the 20/16→30/24 abstraction is now resolved — v2 is fit and
-  SERVED in prod, so the abstraction-mismatch guard no longer blocks enabling exploit).
+  live last-N over a hard gate + batch). The v3 models are fit on D1.6B's `spr5a` keys and stamped,
+  so the abstraction-mismatch guard accepts them; the v3 population refit workflow is still to be
+  wired (it fails closed until then).
 
 Dependency chain: **0 → 1 → 2 → 3 → 4 → 5** (1a and 1b are independent quick wins; 2 is
 high-leverage but technically optional before 3; 3 strictly gates 4).

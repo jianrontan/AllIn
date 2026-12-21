@@ -1,5 +1,10 @@
 # Rust core: river solver + MCCFR trainer
 
+> **Status 2026-12-22:** the Rust trainer trained the served v3 blueprint (D1.6B), and
+> `allin_core.rank_batch` speeds up live play. The Rust river solver is built and parity-tested
+> but not served (prod runs `ALLIN_RIVER_BACKEND=python`). Merged to main with v3. The log
+> below is kept as written; "served v2" in it means what was served then.
+
 Branch `rust-core`. Goal: move the two compute-bound parts of AllIn — the live
 **river subgame solver** and the **blueprint MCCFR trainer** — into Rust
 (`backend/core-rs`, Python module `allin_core` via PyO3/maturin), so that

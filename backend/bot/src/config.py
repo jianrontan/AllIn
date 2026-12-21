@@ -135,11 +135,10 @@ def resolve_blueprint_path(blueprint_dir=None):
         return path
 
     blueprint_dir = Path(blueprint_dir) if blueprint_dir else _DEFAULT_BLUEPRINT_DIR
-    # Auto-resolution serves v2-format blueprints on the root (v2) abstraction
-    # only: the serving path builds v2 keys with the root buckets, so an spr5
-    # (Phase 6) or v3-abstraction blueprint with more iterations must never be
-    # auto-selected. Point ALLIN_BLUEPRINT_DB at one explicitly (and the readers'
-    # key-format and abstraction guards decide whether it can be used).
+    # Auto-resolution considers only blueprints the serving path can use: a known
+    # key format, an existing abstraction directory and a serving menu mode
+    # (_servable_by_default; v3 blueprints qualify). The loader still verifies the
+    # abstraction id. Point ALLIN_BLUEPRINT_DB at a file to bypass the choice.
     candidates = [p for p in blueprint_dir.glob("blueprint_*.db")
                   if _servable_by_default(p)]
     if not candidates:

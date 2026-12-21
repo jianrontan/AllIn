@@ -9,7 +9,7 @@ skinparam defaultFontSize 12
 participant "BlueprintTrainer\n.train_blueprint(iters)" as BT
 participant "PokerGame" as PG
 participant "keys\n.make_info_set_key" as KEYS
-participant "CardAbstraction\n(pf_0..29 / PostflopV2)" as CA
+participant "CardAbstraction\n(pf_0..168 / PostflopV2)" as CA
 participant "InformationSet" as IS
 participant "BlueprintDB" as DB
 
