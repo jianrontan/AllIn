@@ -20,9 +20,8 @@ const bullets = (points) => (
 
 export const ANNOUNCEMENTS = [
     {
-        // DRAFT: set id + date to the actual launch day before the frontend deploy.
-        id: 'botv3-2026-12-18',
-        date: 'December 18, 2026',
+        id: 'botv3-2026-12-22',
+        date: 'December 22, 2026',
         title: 'Bot v3 is live',
         body: (
             <>
