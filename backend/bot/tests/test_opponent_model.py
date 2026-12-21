@@ -31,9 +31,13 @@ _DB = next((p for p in (
     if os.path.exists(p)), None)
 
 
-def _artifacts_present():
-    return bool(_DB) and os.path.exists(os.path.join(_MODEL_DIR, 'model_population.json'))
 _XY = '2a1a069d-d241-4e3f-9321-418ebf516c47'        # XYyyyy: verified preflop over-limper
+
+
+def _artifacts_present():
+    # Needs the known player's own fitted model too (git-ignored; CI has only the population).
+    return (bool(_DB) and os.path.exists(os.path.join(_MODEL_DIR, 'model_population.json'))
+            and os.path.exists(os.path.join(_MODEL_DIR, f'model_built_{_XY}.json')))
 _LEGAL = ('fold', 'call', 'bet_small', 'bet_medium', 'bet_large', 'bet_xlarge')   # preflop open menu
 _KEY = 'pf_8_ip_'                                   # XYyyyy limps ~always here; GTO raises ~18%
 
@@ -90,8 +94,8 @@ def run():
 def test_human_model():
     if not _artifacts_present():
         import pytest
-        pytest.skip(f'needs {_MODEL_DIR}/model_population.json and a 30/24/10 blueprint '
-                    '(set ALLIN_OPPONENT_MODEL_DIR)')
+        pytest.skip(f'needs {_MODEL_DIR}/model_population.json, the known player\'s '
+                    'model_built file and a 30/24/10 blueprint (set ALLIN_OPPONENT_MODEL_DIR)')
     assert run()
 
 

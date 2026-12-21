@@ -108,9 +108,15 @@ def test_health_requires_stack_not_just_build_sha():
         with pytest.raises(ValueError):health.check({**d,field:value},'abc1234')
 
 
+def _workflow(name):
+    # The image omits .github (.dockerignore); CI runs these two tests on the runner instead.
+    path=BOT.parents[1]/'.github/workflows'/name
+    if not path.is_file():pytest.skip(f'{name} is not in this tree (inside the image)')
+    return path.read_text()
+
+
 def test_workflow_requires_manual_signoff_and_exact_validated_image():
-    repo=BOT.parents[1]
-    workflow=(repo/'.github/workflows/backend-deploy.yml').read_text()
+    workflow=_workflow('backend-deploy.yml')
     validate,deploy=workflow.split('\n  deploy:\n',1)
     assert 'aws-actions/configure-aws-credentials' not in validate
     assert "if: github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main'" in deploy
@@ -129,7 +135,7 @@ def test_workflow_requires_manual_signoff_and_exact_validated_image():
 
 
 def test_frontend_promotion_is_manual_and_uses_validated_bundle():
-    text=(BOT.parents[1]/'.github/workflows/frontend-deploy.yml').read_text()
+    text=_workflow('frontend-deploy.yml')
     validate,deploy=text.split('\n  deploy:\n',1)
     assert 'npm run lint' in validate and 'npm run build' in validate
     assert 'cloudflare/wrangler-action' not in validate

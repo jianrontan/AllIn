@@ -44,7 +44,11 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install release verification dependencies
-        run: python -m pip install numpy==1.26.4 phevaluator==0.5.3.1
+        run: python -m pip install numpy==1.26.4 phevaluator==0.5.3.1 pytest
+      # The image omits .github, so the workflow-contract tests run here on the runner.
+      - name: Check the deploy workflow contracts
+        working-directory: backend/bot
+        run: python -m pytest tests/test_v3_release.py -q -k 'workflow_requires or frontend_promotion'
       - name: Fetch and verify reviewed assets-v3
         id: release
         env:
