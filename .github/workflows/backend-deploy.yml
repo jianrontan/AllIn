@@ -1,6 +1,8 @@
 # Ordinary pushes validate only. Production mutation needs a deliberate manual
 # dispatch from main, deploy=true, and the production environment's approval rules.
-name: Backend validate and deploy
+# One deploy run ships both halves on one approval: the backend, then the frontend.
+# frontend-deploy.yml stays for site-only changes (minutes, no server restart).
+name: Validate and deploy (backend + frontend)
 on:
   push:
     branches: [main]
@@ -10,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       deploy:
-        description: Deploy the validated v3 release to production (requires sign-off)
+        description: Deploy backend, then frontend, to production (one approval)
         type: boolean
         default: false
       full_tests:
@@ -60,7 +62,7 @@ jobs:
       # The image omits .github, so the workflow-contract tests run here on the runner.
       - name: Check the deploy workflow contracts
         working-directory: backend/bot
-        run: python -m pytest tests/test_v3_release.py -q -k 'workflow_requires or frontend_promotion or load_test_gate'
+        run: python -m pytest tests/test_v3_release.py -q -k 'workflow_requires or frontend_promotion or full_deploy or load_test_gate'
       - name: Fetch and verify reviewed assets-v3
         id: release
         env:
@@ -155,9 +157,35 @@ jobs:
           retention-days: 1
           compression-level: 0
 
+  # Built before the approval, so a frontend that does not build stops the whole deploy.
+  frontend:
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: npm run lint
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
+      - uses: actions/upload-artifact@v4
+        with:
+          name: validated-frontend
+          path: frontend/dist
+          retention-days: 1
+
   deploy:
     if: github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main'
-    needs: validate
+    needs: [validate, frontend]
     runs-on: ubuntu-latest
     timeout-minutes: 35
     environment: production
@@ -249,3 +277,31 @@ jobs:
             sleep 10
           done
           echo '::error::Intended v3 stack failed deployment verification'; exit 1
+
+  # No environment of its own: it runs only after the approved backend deploy above has
+  # passed its live health check, so that approval covers both.
+  deploy-frontend:
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main'
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: allin-production-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reject a stale production dispatch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+      - uses: actions/download-artifact@v4
+        with:
+          name: validated-frontend
+          path: frontend/dist
+      - uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy frontend/dist --project-name=allin --branch=main

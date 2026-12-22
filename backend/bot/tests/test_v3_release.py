@@ -145,6 +145,18 @@ def test_frontend_promotion_is_manual_and_uses_validated_bundle():
     assert 'environment: production' in deploy and 'validated-frontend' in deploy
 
 
+def test_full_deploy_ships_the_frontend_only_after_the_approved_backend():
+    jobs=_workflow('backend-deploy.yml').split('\njobs:\n',1)[1]
+    build,rest=jobs.split('\n  frontend:\n',1)[1].split('\n  deploy:\n',1)
+    backend,publish=rest.split('\n  deploy-frontend:\n',1)
+    guard="if: github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main'"
+    assert 'npm run lint' in build and 'npm run build' in build and 'validated-frontend' in build
+    assert 'needs: [validate, frontend]' in backend and 'environment: production' in backend
+    assert guard in publish and 'needs: deploy\n' in publish and 'validated-frontend' in publish
+    assert 'Reject a stale production dispatch' in publish and 'id-token' not in publish
+    assert jobs.count('cloudflare/wrangler-action')==1 and 'cloudflare/wrangler-action' in publish
+
+
 def _gate():
     path=BOT.parents[1]/'.github/scripts/load_test_gate.py'
     if not path.is_file():pytest.skip('.github is not in this tree (inside the image)')

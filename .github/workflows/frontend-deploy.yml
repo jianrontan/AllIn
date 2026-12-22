@@ -1,4 +1,5 @@
 # Build/lint on changes; publish only a reviewed, exact built bundle after approval.
+# Deploy from here only for site-only changes; backend-deploy.yml ships backend + frontend.
 name: Frontend validate and deploy
 on:
   push:
