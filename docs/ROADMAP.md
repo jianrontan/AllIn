@@ -861,8 +861,8 @@ Tracked in [V3_BLUEPRINT_PLAN.md](V3_BLUEPRINT_PLAN.md) (steps, results, gates) 
   layers +61 ± 33 vs D alone). Fits the Lightsail Micro. Release `assets-v3` published.
 - ✅ DBR (V3.13) and pruning arm E (V3.12) dropped after their gates; V3.7–V3.9 (Rust river
   serving, sub-minimum anchor, river menus) built but not served (gates still to run).
-- ⏳ Deploy (manual, approved, after a load test of the merged commit), then the v3
-  population refit workflow.
+- ✅ Deployed 2026-12-22 (main `7d06936`), after a load test of the merged commit.
+- ⏳ The v3 population refit workflow.
 
 Earlier status (2026-11-15):
 - ✅ Rust trainer (~50k it/s on 12 cores), spr5 keys, the preflop 5-bet jam (`capped_pj`),

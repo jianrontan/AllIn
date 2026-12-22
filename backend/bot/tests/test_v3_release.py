@@ -109,7 +109,7 @@ def test_health_requires_stack_not_just_build_sha():
 
 
 def _workflow(name):
-    # The image omits .github (.dockerignore); CI runs these two tests on the runner instead.
+    # The image omits .github (.dockerignore); CI runs these tests on the runner instead.
     path=BOT.parents[1]/'.github/workflows'/name
     if not path.is_file():pytest.skip(f'{name} is not in this tree (inside the image)')
     return path.read_text()
@@ -123,6 +123,8 @@ def test_workflow_requires_manual_signoff_and_exact_validated_image():
     assert 'environment: production' in deploy
     assert 'ALLIN_V3_RESOURCE_GATE_COMMIT' in deploy and 'ALLIN_V3_RESOURCE_GATE_MANIFEST_SHA256' in deploy
     assert deploy.index('Require recorded production resource sign-off') < deploy.index('aws-actions/configure-aws-credentials')
+    assert 'run: python .github/scripts/load_test_gate.py\n' in deploy       # enforcing, not --report
+    assert deploy.index('load_test_gate.py') < deploy.index('aws-actions/configure-aws-credentials')
     assert 'docker load' in deploy and 'docker push' in deploy and 'docker/build-push-action' not in deploy
     assert 'ALLIN_RELEASE_MANIFEST_SHA256' in deploy
     # The tested per-worker cache limits are pinned, not left to a stale service value.
@@ -141,3 +143,33 @@ def test_frontend_promotion_is_manual_and_uses_validated_bundle():
     assert 'cloudflare/wrangler-action' not in validate
     assert "if: github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main'" in deploy
     assert 'environment: production' in deploy and 'validated-frontend' in deploy
+
+
+def _gate():
+    path=BOT.parents[1]/'.github/scripts/load_test_gate.py'
+    if not path.is_file():pytest.skip('.github is not in this tree (inside the image)')
+    spec=importlib.util.spec_from_file_location('load_test_gate',path)
+    gate=importlib.util.module_from_spec(spec);spec.loader.exec_module(gate)
+    return gate
+
+
+def test_load_test_gate_only_passes_changes_that_cannot_affect_it():
+    gate=_gate();wf=_workflow('backend-deploy.yml')
+    small=['backend/api/strategy_api.py','backend/bot/src/game/hand_store.py','backend/bot/tests/test_x.py',
+           'docs/ROADMAP.md','README.md','frontend/src/App.jsx','.github/workflows/backend-deploy.yml']
+    assert gate.reasons(small,wf,wf,'m','m')==[]
+    for path in ('backend/bot/src/subgame/river_subgame_solver.py','backend/bot/src/game/session_store.py',
+                 'backend/bot/analysis/abstractions/v3/abstraction.json','backend/core-rs/src/lib.rs',
+                 'backend/requirements.txt','Dockerfile','docker-entrypoint.sh','.dockerignore','something/new.py'):
+        assert gate.reasons(small+[path],wf,wf,'m','m')==[f'file: {path}']
+
+
+def test_load_test_gate_catches_settings_and_bot_files():
+    gate=_gate();wf=_workflow('backend-deploy.yml')
+    for key in ('ALLIN_WORKERS','ALLIN_THREADS','ALLIN_RIVER_MENU','ALLIN_BUCKET_CACHE_ENTRIES','ALLIN_BLUEPRINT_DB'):
+        value=gate.settings(wf)[key]
+        assert gate.reasons([],wf,wf.replace(f'"{key}":{value}',f'"{key}":"changed"'),'m','m')==[f'server setting: {key}']
+    assert gate.reasons([],wf,'','m','m')
+    for tested,now in (('m','other'),('',''),('','m')):
+        assert len(gate.reasons([],wf,wf,tested,now))==1
+    assert gate.check('','m','m') and gate.check('7d06936','m','m') and gate.check('0'*40,'m','m')
