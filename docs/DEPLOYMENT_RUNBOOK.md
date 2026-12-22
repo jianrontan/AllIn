@@ -366,11 +366,20 @@ Since the v3 release work, a push or pull request only **validates**; deploying 
 - `.github/workflows/backend-deploy.yml` — validate: fetches the pinned `assets-v3` bundle
   (`ALLIN_V3_MANIFEST_SHA256`), runs the Dockerfile's test stages (pytest, native Rust
   tests, parity), builds the `prod` image and runs `scripts/check_v3_health.py` against it.
-  Deploy (main only): refuses unless main's HEAD is the dispatched commit and the
-  `ALLIN_V3_RESOURCE_GATE_COMMIT` / `ALLIN_V3_RESOURCE_GATE_MANIFEST_SHA256` variables match
-  it, pushes the exact validated image to ECR, merges the v3 serving env over the current
+  Deploy (main only): refuses unless main's HEAD is the dispatched commit and it needs no new
+  load test (below), pushes the exact validated image to ECR, merges the v3 serving env over the current
   Lightsail deployment (other env vars and secrets are kept), creates the deployment and
   polls the live `/api/healthz` with the same health checker.
+- **When a deploy needs a new load test.** `.github/scripts/load_test_gate.py` compares the
+  commit with the last load-tested one (`ALLIN_V3_RESOURCE_GATE_COMMIT`). No test is needed
+  while everything changed since then is in its `EXEMPT` list: the API layer, the stats and
+  leaderboard stores, tests, scripts, docs, frontend and workflows. Anything else (bot code, solver,
+  Rust core, dependencies, Dockerfile, entrypoint, abstractions), a changed serving setting in
+  the workflow, or a release manifest other than `ALLIN_V3_RESOURCE_GATE_MANIFEST_SHA256` needs
+  one. Every run prints the answer; a deploy run fails on it before the long checks. After a
+  test passes, set the commit variable to the tested commit (full SHA); leave it alone otherwise.
+  An API change that adds caching, threads or heavy work deserves a load test even though the
+  script lets it through.
 - `.github/workflows/frontend-deploy.yml` — validate: `npm ci`, lint, build. Deploy (main
   only, newest commit only): publishes that built bundle with `wrangler pages deploy`.
 
@@ -390,7 +399,7 @@ secret (Pages:Edit scope). See `docs/private/CICD_SETUP.md` for the one-time IAM
   retired; never overwrite a published release.) Build a new allowlisted bundle with
   `prepare_v3_release.py prepare` / `verify` (see "December 2026 v3 release preparation" below), publish it as a
   NEW release tag, update the Dockerfile/fetch script and health checker for its identity,
-  set `ALLIN_V3_MANIFEST_SHA256` to the new manifest, load-test the merged commit, update the
+  set `ALLIN_V3_MANIFEST_SHA256` to the new manifest, load-test the commit, update the
   two resource-gate variables, then run the manual deploy. **No DB migration is needed** —
   the blueprint is immutable runtime data baked into the image.
 
@@ -547,7 +556,7 @@ Its standalone DB SHA256 is
 Local API health using this exact bundle passes the intended-stack checker.
 This is not an exact Linux image or production-shaped resource test.
 
-**v3 cutover checklist (status 2026-12-22).**
+**v3 cutover checklist (done: v3 went live on 2026-12-22, main `7d06936`).**
 
 1. ✅ Published to release `assets-v3` on 2026-12-18; a fresh download passes `verify`.
    Set repository variable `ALLIN_V3_MANIFEST_SHA256` to the manifest hash above **before**
@@ -558,11 +567,10 @@ This is not an exact Linux image or production-shaped resource test.
    clamp reasons and the full serving configuration. Old single-player mounted
    Step G tests cannot certify this policy or the new release image. (Done on rust-core
    for the corrected policy: fits the Micro, non-river bot p95 ~1.4 s at a quarter CPU.
-   Re-run on the merged main commit's image, recording the image digest, manifest and
-   effective settings, before step 3.)
+   Re-run on the merged main commit's image on 2026-12-22: passed.)
 3. Record the exact tested full commit SHA in `ALLIN_V3_RESOURCE_GATE_COMMIT` and
-   manifest in `ALLIN_V3_RESOURCE_GATE_MANIFEST_SHA256`. Those must match the
-   dispatched source and reviewed assets before the deploy job assumes AWS access.
+   manifest in `ALLIN_V3_RESOURCE_GATE_MANIFEST_SHA256`. The deploy job checks them
+   before it assumes AWS access (see "When a deploy needs a new load test").
 4. Configure required reviewers for the GitHub `production` environment; request
    the separate deployment sign-off. Use the manual main-branch workflow only then.
 

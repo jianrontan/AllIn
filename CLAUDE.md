@@ -141,8 +141,9 @@ Plans and progress logs: `docs/RUST_CORE_PLAN.md`, `docs/PHASE6_ABSTRACTION_PLAN
   stack is D + Python/CFR+ river menu A + `auto` + aggregate human read/jam read/tilt.
   Release `assets-v3` is published (manifest `54a5ba1b…`). The corrected strength check
   passes (human layers +61 ± 33 mbb/hand, full stack +21 ± 41 vs D alone) and the
-  quarter-CPU load test fits the Micro (non-river bot p95 ~1.4 s). The deploy is gated on a
-  load test of the merged main commit and the resource-gate repo variables (runbook).
+  quarter-CPU load test fits the Micro (non-river bot p95 ~1.4 s). v3 went live on
+  2026-12-22. A deploy needs a new load test only when bot code, serving settings or bot files
+  changed since the last tested commit (`.github/scripts/load_test_gate.py`, runbook).
   The December deployment review found and fixed a mid-hand `botRead` leak, trusted-read
   safety bypass, lookup-cache fan-out, cross-policy session restore, Explorer normalization/
   duplicate bucketing, and evaluation river/jam-cap issues. `auto` now checks both exploit
