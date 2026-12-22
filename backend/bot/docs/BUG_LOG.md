@@ -10,6 +10,35 @@ wasn't caught earlier, retrain impact, and lessons. Append new bugs at the top.
 
 ---
 
+## BUG-047 — A temporary error on page load abandoned the player's game
+
+- **Date:** 2026-12-22 (Codex post-launch review) · **Area:** frontend (`AiGame.jsx`) ·
+  **Severity:** medium · **Status:** fixed on rust-core; live since 2026-06-09 until deployed
+- **Symptom:** opening the game page while the server was busy (503) or unreachable dealt a new
+  game. The hand in progress was left behind, and the inactivity sweeper later folded and
+  counted it.
+- **Root cause:** `startSession` treated every failed `/api/game/state` as an expired session
+  and cleared the stored id.
+- **Fix:** only a 404 clears it (the API uses 404 for a missing, expired or not-owned
+  session). Any other error keeps the id and shows the existing "Try again" screen, which
+  resumes the same hand. Checked in the browser with a forced 503, a failed request and a 404.
+- **Lesson:** "could not ask" is not "does not exist". Discard state only on a definite answer.
+
+## BUG-046 — Session reads could return the state before the last write
+
+- **Date:** 2026-12-22 (Codex post-launch review) · **Area:** `DynamoDBSessionStore.get` ·
+  **Severity:** high · **Status:** fixed on rust-core; live since 2026-06-08 until deployed
+- **Symptom:** none confirmed in production. In a simulation, a repeated fold returned 200
+  twice and recorded two losses. A stale read could also rewind play or 404 a new session.
+- **Root cause:** `get_item` without `ConsistentRead=True` is eventually consistent. The session
+  lock orders the requests, but the next holder could still read the previous holder's old
+  copy, including an old `result_recorded` flag, the only guard against counting a hand twice.
+- **Fix:** `ConsistentRead=True`. `/state`, every game action and the sweeper's re-check all
+  read through this method. The regression test models a lagging replica.
+- **Why not caught:** the in-memory store, moto and DynamoDB Local always return the latest
+  write, so no test or load run could show it.
+- **Lesson:** a lock only protects a read-modify-write if the read is strongly consistent.
+
 ## BUG-045 — Training-sized bucket caches would push two Micro workers past 1 GB
 
 - **Date:** 2026-12-17 · **Area:** serving memory (`card_abstractions.py`, `postflop_v2.py`,

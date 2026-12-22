@@ -20,14 +20,15 @@ This page is an index. Pick the doc that matches what you're trying to do.
 - **Frontend** — Cloudflare Pages serves the React/Vite SPA at
   `allin.jianrontan.com`. CI/CD: `.github/workflows/frontend-deploy.yml` lints and
   builds on every push/PR, and publishes with `wrangler pages deploy` only on a manual,
-  approved dispatch of main's newest commit. Roll back from the Cloudflare Pages dashboard.
+  approved dispatch of main's newest commit. A backend deploy publishes it too. Roll back from the Cloudflare Pages dashboard.
 - **Backend** — Flask + gunicorn in a Docker container on AWS Lightsail
   Containers (Micro, 1 node, `ap-southeast-1`), reachable at
   `api-allin.jianrontan.com` behind Cloudflare's edge (TLS, WAF rate limit on
   `/api/strategy/river-solve`). CI/CD: `.github/workflows/backend-deploy.yml`
   builds + tests inside the Dockerfile's test stages and health-checks the `prod`
   image on every push/PR; a manual, approved, resource-gated dispatch pushes that
-  image to ECR, writes the v3 serving env and rolls a new Lightsail deployment.
+  image to ECR, writes the v3 serving env and rolls a new Lightsail deployment, then
+  publishes the frontend on the same approval.
 - **Persistent state** — DynamoDB with PITR on all four tables (`allin-sessions`
   with TTL, `allin-players`, `allin-global`, `allin-hands`).
 - **Auth** — AWS Cognito User Pool federated to Google IdP (implicit grant,

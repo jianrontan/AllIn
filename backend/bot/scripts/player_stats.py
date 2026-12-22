@@ -3,6 +3,7 @@
 leaderboard cut). Read-only. Run from anywhere:  python scripts/player_stats.py"""
 import argparse
 import os
+from datetime import datetime
 from decimal import Decimal
 
 
@@ -20,6 +21,8 @@ def main():
     ap.add_argument('--min-hands', type=int, default=0,
                     help='with --rank, hide players below this many hands '
                          '(filters out small-sample noise; 50 is the credible floor)')
+    ap.add_argument('--recent', type=int, nargs='?', const=20, metavar='N',
+                    help='print the N most recently active players (default 20), newest first')
     args = ap.parse_args()
 
     import boto3
@@ -79,6 +82,17 @@ def main():
             name = p.get('handle') or 'anon'
             acct = 'yes' if p.get('isRegistered') else ''
             print(f"  {i:>3} {name:<18}{int(h):>6}{n:>9.0f}{n / h:>9.2f}  {acct}")
+
+    if args.recent:
+        # lastSeen is stamped by every finished hand, and by a sign-in or username change.
+        print("\nmost recently active (lifetime totals, your local time):")
+        print(f"  {'last active':<18}{'player':<18}{'hands':>6}{'netBB':>9}  acct")
+        print("  " + "-" * 55)
+        for p in sorted(played, key=lambda p: num(p.get('lastSeen')), reverse=True)[:args.recent]:
+            seen = num(p.get('lastSeen'))
+            when = datetime.fromtimestamp(seen).strftime('%Y-%m-%d %H:%M') if seen else 'unknown'
+            print(f"  {when:<18}{p.get('handle') or 'anon':<18}{int(num(p.get('hands'))):>6}"
+                  f"{num(p.get('netBB')):>9.0f}  {'yes' if p.get('isRegistered') else ''}")
 
     if args.csv:
         import csv
