@@ -475,7 +475,11 @@ function AiGame() {
                     if (v.playerId) adoptPlayerId(v.playerId);
                     setView(v);
                     return;                          // restored cleanly
-                } catch {
+                } catch (e) {
+                    // Only a 404 means the game is gone. Anything else (busy server, lost
+                    // connection) is temporary: keep the id so "Try again" resumes the hand,
+                    // instead of dealing a new game and leaving this one to be auto-folded.
+                    if (e.status !== 404) throw e;
                     clearStoredSessionId();          // expired / unknown -> fresh game
                 }
             }

@@ -130,6 +130,38 @@ def test_dynamo_lock_writes_int_expiry():
     _passed("dynamo lock writes an int expiry (BUG-028 regression guard)")
 
 
+class _EventuallyConsistentTable(_LockFakeTable):
+    """Models DynamoDB's default read: until a replica catches up, get_item returns the
+    version BEFORE the latest write unless the caller asks for ConsistentRead."""
+    def __init__(self):
+        super().__init__()
+        self.versions = {}
+    def put_item(self, **kwargs):
+        item = kwargs['Item']
+        self.versions.setdefault(item['session_id'], [None]).append(item)
+        return super().put_item(**kwargs)
+    def get_item(self, Key, ConsistentRead=False):
+        versions = self.versions.get(Key['session_id'], [None])
+        item = versions[-1] if ConsistentRead else versions[max(0, len(versions) - 2)]
+        return {'Item': item} if item else {}
+
+
+def test_dynamo_get_never_returns_a_stale_session():
+    """BUG-046: the next lock holder must see the previous holder's write. A stale read
+    replayed a finished hand (counted twice) or 404'd a session that had just been created."""
+    store = _lock_store(lease=90.0, ttl=3600)
+    store._table = _EventuallyConsistentTable()
+    with store.lock('s1'):
+        store.put('s1', {'status': 'in_hand'})
+    with store.lock('s1'):
+        assert store.get('s1') == {'status': 'in_hand'}, "a new session must be readable at once"
+        store.put('s1', {'status': 'hand_over', 'result_recorded': True})
+    with store.lock('s1'):
+        assert store.get('s1') == {'status': 'hand_over', 'result_recorded': True}, \
+            "a repeated request must see the finished hand, not the state before it"
+    _passed("dynamo get reads the latest session state")
+
+
 def test_dynamo_put_writes_int_expiry():
     """The session-data put expiry must also be int even if _ttl is a float."""
     store = _lock_store(lease=90.0, ttl=3600.0)      # float ttl
@@ -145,6 +177,7 @@ if __name__ == "__main__":
         test_dynamo_iter_active_filters_and_paginates,
         test_dynamo_iter_active_partial_on_scan_error,
         test_dynamo_lock_writes_int_expiry,
+        test_dynamo_get_never_returns_a_stale_session,
         test_dynamo_put_writes_int_expiry,
     ]
     print("Running SessionStore tests...\n")

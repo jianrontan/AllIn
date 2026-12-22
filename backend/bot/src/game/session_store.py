@@ -191,7 +191,10 @@ class DynamoDBSessionStore(SessionStore):
         return f"__lock__{session_id}"
 
     def get(self, session_id):
-        resp = self._table.get_item(Key={'session_id': session_id})
+        # ConsistentRead: DynamoDB's default read can return the state from before the previous
+        # lock holder's put. Acting on that replays a finished hand (counting it twice), rewinds
+        # play, or reports a session that was just created as missing.
+        resp = self._table.get_item(Key={'session_id': session_id}, ConsistentRead=True)
         item = resp.get('Item')
         if item is None:
             return None
