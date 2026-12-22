@@ -48,3 +48,20 @@ backend/bot/perf_baseline.pkl
 # extends the base + runs pytest), the tests must be present in the image. Size
 # cost is ~1.7MB -- negligible. The prod image still carries them; gunicorn
 # never invokes pytest so there's no runtime impact.
+
+# Rust build outputs and local training runs never belong in an image context.
+**/target/
+**/.venv/
+.claude/
+backend/core-rs/fixtures/
+backend/core-rs/bench/*.json
+backend/bot/analysis/blueprints_rs/
+
+# Only aggregate, reviewed human models may enter an image. Personal profiles,
+# raw hand exports and DBR fitting caches must never ride along in local builds.
+backend/bot/analysis/opponent_models/*
+!backend/bot/analysis/opponent_models/model_population.json
+!backend/bot/analysis/opponent_models/v3/
+backend/bot/analysis/opponent_models/v3/*
+!backend/bot/analysis/opponent_models/v3/model_population.json
+!backend/bot/analysis/opponent_models/v3/jam_read.json

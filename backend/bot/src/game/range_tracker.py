@@ -59,6 +59,75 @@ _RANKS = ['2', '3', '4', '5', '6', '7', '8', '9', 'T', 'J', 'Q', 'K', 'A']
 _SUITS = ['H', 'D', 'C', 'S']
 _FULL_DECK = [s + r for r in _RANKS for s in _SUITS]
 _ALL_COMBOS = list(combinations(_FULL_DECK, 2))   # 1326 two-card combos
+# hero_equity's batch evaluator: allin_core.rank_batch is the Rust port of rank7 (same
+# Cactus-Kev values, parity-tested); card id = index into _FULL_DECK. Without the
+# extension, hero_equity keeps the pure-Python loop.
+try:
+    from allin_core import rank_batch as _RANK_BATCH
+except ImportError:                                   # extension not built
+    _RANK_BATCH = None
+_CARD_ID = {c: i for i, c in enumerate(_FULL_DECK)}
+
+
+_SHOWDOWN_CACHE = OrderedDict()     # (hero, board, runouts) -> (column of hand, score, valid)
+_SHOWDOWN_CACHE_MAX = 8             # one live spot asks 4-5 times (the tilt); 1-2 MB per entry
+_SHOWDOWN_LOCK = threading.Lock()
+
+
+def _equity_batch(hero, board, runouts, live):
+    """hero_equity's loop as a cached win/tie table: the same runouts, card removal and
+    per-runout weighted average (equal up to float summation order)."""
+    col, score, valid = _showdown_table(hero, board, runouts)
+    idx = np.fromiter((col[h] for h, _ in live), dtype=np.intp, count=len(live))
+    w = np.fromiter((wt for _, wt in live), dtype=float, count=len(live))
+    eq = score[:, idx] @ w
+    wt = valid[:, idx] @ w
+    ok = wt > 0.0
+    return float(np.mean(eq[ok] / wt[ok])) if ok.any() else 0.5
+
+
+def _showdown_table(hero, board, runouts):
+    """Per runout x opponent hand (every hand clear of hero + board): score 1 when the hero
+    wins, .5 on a tie, 0 on a loss, and whether the runout leaves that hand possible. One
+    rank_batch pass; the weights are applied by the caller, so the tilt's repeated equity
+    calls on one spot (full range, then each calling range) share it."""
+    key = (tuple(hero), tuple(board), tuple(runouts))
+    with _SHOWDOWN_LOCK:
+        hit = _SHOWDOWN_CACHE.get(key)
+        if hit is not None:
+            _SHOWDOWN_CACHE.move_to_end(key)
+            return hit
+    dead = set(hero) | set(board)
+    hands = [h for h in _ALL_COMBOS if h[0] not in dead and h[1] not in dead]
+    R, H, need = len(runouts), len(hands), len(runouts[0])
+    ro = np.array([[_CARD_ID[c] for c in r] for r in runouts], dtype=np.uint8).reshape(R, need)
+    base = np.array([_CARD_ID[c] for c in board], dtype=np.uint8)
+    h1 = np.array([_CARD_ID[h[0]] for h in hands], dtype=np.uint8)
+    h2 = np.array([_CARD_ID[h[1]] for h in hands], dtype=np.uint8)
+    hero_rows = np.empty((R, 7), dtype=np.uint8)
+    hero_rows[:, 0] = _CARD_ID[hero[0]]
+    hero_rows[:, 1] = _CARD_ID[hero[1]]
+    hero_rows[:, 2:2 + len(base)] = base
+    hero_rows[:, 2 + len(base):] = ro
+    hr = np.asarray(_RANK_BATCH(hero_rows))
+    valid = np.ones((R, H), dtype=bool)                # the runout leaves the hand possible
+    for j in range(need):
+        valid &= (h1[None, :] != ro[:, j, None]) & (h2[None, :] != ro[:, j, None])
+    ri, hi = np.nonzero(valid)
+    rows = np.empty((len(ri), 7), dtype=np.uint8)
+    rows[:, 0] = h1[hi]
+    rows[:, 1] = h2[hi]
+    rows[:, 2:2 + len(base)] = base
+    rows[:, 2 + len(base):] = ro[ri]
+    orr = np.asarray(_RANK_BATCH(rows))
+    score = np.zeros((R, H))                           # 1 hero wins, .5 tie (lower = stronger)
+    score[ri, hi] = np.where(hr[ri] < orr, 1.0, np.where(hr[ri] == orr, 0.5, 0.0))
+    entry = ({h: i for i, h in enumerate(hands)}, score, valid)
+    with _SHOWDOWN_LOCK:
+        _SHOWDOWN_CACHE[key] = entry
+        while len(_SHOWDOWN_CACHE) > _SHOWDOWN_CACHE_MAX:
+            _SHOWDOWN_CACHE.popitem(last=False)
+    return entry
 
 
 # --------------------------------------------------------------------------
@@ -77,15 +146,14 @@ _ALL_COMBOS = list(combinations(_FULL_DECK, 2))   # 1326 two-card combos
 # action on a given board pays ~1326 get_bucket calls; every subsequent one is
 # a dict hit.
 #
-# ASSUMPTION: one bucketing scheme per process. The buckets are keyed on the
-# board alone (not the CardAbstraction instance), which is correct because the
-# baked tables / centroids are process-global and deterministic -- two
-# CardAbstraction objects in the same process bucket identically. This mirrors
-# the existing process-global `_RIVER_BOARD_CACHE` in postflop_v2. The
-# `test_range_tracker_bucket_cache` test guards the cached path against the
-# direct get_bucket path for the real abstraction.
+# The postflop maps are keyed by (abstraction, board): two CardAbstraction objects
+# over the SAME abstraction dir bucket identically, so they share entries, but a v2
+# and a v3 tracker in one process must not (v3's river has 20 buckets, v2's 10).
+# Preflop buckets are not versioned (every abstraction uses the same 169 hands), so
+# that map is filled once. The `test_range_tracker_bucket_cache` tests guard the
+# cached path against the direct get_bucket path.
 _PF_BUCKET_CACHE = {}                 # hand_tuple -> preflop bucket (fill-once)
-_POSTFLOP_BUCKET_CACHE = OrderedDict()  # board_slice_tuple -> {hand_tuple: bucket}
+_POSTFLOP_BUCKET_CACHE = OrderedDict()  # (abstraction, board_slice) -> {hand_tuple: bucket}
 _BUCKET_CACHE_LOCK = threading.Lock()
 # LRU bound on distinct boards held. A board only needs to stay hot for the
 # few actions of one street (seconds), plus the boards of other concurrent
@@ -106,13 +174,22 @@ def _preflop_bucket_map(cards):
     return _PF_BUCKET_CACHE
 
 
+def _postflop_cache_key(cards, board_slice):
+    """Cache key for `cards`' buckets on `board_slice`: the real path of the
+    abstraction dir it buckets with (None for a stand-in without one)."""
+    adir = getattr(getattr(cards, 'postflop', None), 'dir', None)
+    return (os.path.realpath(adir) if adir else None, board_slice)
+
+
 def _postflop_bucket_map(cards, board_slice):
     """{hand_tuple -> strength bucket} for every combo not colliding with
-    `board_slice`, memoized per board (LRU-bounded). board_slice is a tuple."""
+    `board_slice`, memoized per (abstraction, board) (LRU-bounded). board_slice
+    is a tuple."""
+    ck = _postflop_cache_key(cards, board_slice)
     with _BUCKET_CACHE_LOCK:
-        m = _POSTFLOP_BUCKET_CACHE.get(board_slice)
+        m = _POSTFLOP_BUCKET_CACHE.get(ck)
         if m is not None:
-            _POSTFLOP_BUCKET_CACHE.move_to_end(board_slice)
+            _POSTFLOP_BUCKET_CACHE.move_to_end(ck)
             return m
     # Compute outside the lock (get_bucket can be non-trivial). A concurrent
     # double-miss just computes twice and the last writer wins -- harmless,
@@ -122,8 +199,8 @@ def _postflop_bucket_map(cards, board_slice):
     m = {h: cards.get_bucket([h[0], h[1]], board_list)
          for h in _ALL_COMBOS if h[0] not in bset and h[1] not in bset}
     with _BUCKET_CACHE_LOCK:
-        _POSTFLOP_BUCKET_CACHE[board_slice] = m
-        _POSTFLOP_BUCKET_CACHE.move_to_end(board_slice)
+        _POSTFLOP_BUCKET_CACHE[ck] = m
+        _POSTFLOP_BUCKET_CACHE.move_to_end(ck)
         while len(_POSTFLOP_BUCKET_CACHE) > _POSTFLOP_BUCKET_MAX_BOARDS:
             _POSTFLOP_BUCKET_CACHE.popitem(last=False)
     return m
@@ -193,10 +270,12 @@ class RangeTracker:
         self._bucket_cache[ck] = (pf, strength)
         return pf, strength
 
-    def _action_matrix(self, strategy_fn, street, position, bet_pattern, legal, board):
+    def _action_matrix(self, strategy_fn, street, position, bet_pattern, legal, board,
+                       spr=None, key_format=None, tags=None):
         """[n_hands, n_legal] model probabilities per opponent hand at this node.
         Hands sharing an info-set key share a row, so the model is queried once
-        per distinct bucket key."""
+        per distinct bucket key. `spr` is the street's SPR bucket for an spr5
+        blueprint's flop/turn keys (keys.spr_bucket), None for v2 keys."""
         n = len(self.hands)
         legal_t = tuple(legal)
         mat = np.zeros((n, len(legal_t)))
@@ -211,18 +290,21 @@ class RangeTracker:
                 if street == 0:
                     key = make_info_set_key(0, position, pf[i], None, bet_pattern)
                 else:
-                    key = make_info_set_key(street, position, pf[i], strength[i], bet_pattern)
+                    key = make_info_set_key(street, position, pf[i], strength[i], bet_pattern,
+                                            spr=spr, key_format=key_format, tags=tags)
                 row = strategy_fn(key, legal_t)
                 seen[gid] = row
             mat[i] = row
         return mat
 
     # -- Bayesian update + confidence ---------------------------------
-    def observe(self, strategy_fn, action, street, position, bet_pattern, legal, board, blend=None):
+    def observe(self, strategy_fn, action, street, position, bet_pattern, legal, board, blend=None,
+                spr=None, key_format=None, tags=None):
         """Condition the belief on the opponent having taken `action` here, and update confidence by
         how well it matched the model. `blend` (optional) is the pseudo-harmonic translation of an
         OFF-GRID bet -- [(grid_action, weight), ...] -- so the bet is credited to BOTH bracketing sizes
-        (more faithful + less confidence erosion than snapping to the single nearest size)."""
+        (more faithful + less confidence erosion than snapping to the single nearest size). `spr`:
+        the street's SPR bucket when the model is an spr5 blueprint (see _action_matrix)."""
         legal = list(legal)
         # Resolve the observation to (legal action, weight) entries: the BLEND for an off-grid bet, else
         # the single action. Empty (off-MENU / un-snappable -- e.g. a custom raise-to-stack normalized
@@ -234,7 +316,8 @@ class RangeTracker:
         if not obs:
             self.confidence *= _OFF_MENU_CONFIDENCE_DECAY
             return
-        mat = self._action_matrix(strategy_fn, street, position, bet_pattern, legal, board)
+        mat = self._action_matrix(strategy_fn, street, position, bet_pattern, legal, board,
+                                  spr=spr, key_format=key_format, tags=tags)
         idx = [(legal.index(a), w) for a, w in obs]
         col = sum(w * mat[:, i] for i, w in idx)         # per-hand P(observed | hand), blended over brackets
 
@@ -332,6 +415,8 @@ class RangeTracker:
                 if w > 0.0 and h[0] not in dead and h[1] not in dead]
         if not live:
             return 0.5
+        if _RANK_BATCH is not None and len(dead) == len(hero) + len(board):  # no repeated card
+            return _equity_batch(hero, board, runouts, live)
 
         total_eq = 0.0
         total_ro = 0

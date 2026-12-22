@@ -161,8 +161,9 @@ Finer, equity- and texture-driven buckets (the old hand-named buckets are gone):
   `card_abstractions.py`. The fine→coarse collapse happens in
   `cfr/keys.make_info_set_key` for postflop streets. See `CLAUDE.md` for the full
   fine/coarse key contract. (Was 30 fine before the lossless-preflop change.)
-- **Distribution-aware (potential-aware) postflop buckets** — integers; prod v1 = **20 flop /
-  16 turn / 10 river**, v2 = **30 / 24 / 10** (dev-served; assets-v2 cutover pending)
+- **Distribution-aware (potential-aware) postflop buckets** — integers; v1 = **20 flop /
+  16 turn / 10 river**, v2 = **30 / 24 / 10**, the served v3 = **30 / 24 / 20**
+  (`analysis/abstractions/v3/`)
   (`PostflopV2`). Each hand is described by the *distribution* of
   its equity-vs-uniform-range over board runouts (a 30-bin histogram) and clustered by
   Earth Mover's Distance, so hands with equal current equity but different *trajectories*
@@ -270,9 +271,16 @@ read a file a training process holds open. Tables: `info_sets`,
 
 ### `config.py` — `resolve_blueprint_path()`
 
-Picks the active blueprint automatically: the `analysis/blueprints/blueprint_*.db` with the
-highest `total_iterations` (that isn't actively being written), or whatever
-`ALLIN_BLUEPRINT_DB` points at. **No manual promotion step.**
+Picks the active blueprint automatically: whatever `ALLIN_BLUEPRINT_DB` points at (used
+as-is), else the `analysis/blueprints/blueprint_*.db` with the highest `total_iterations`
+(that isn't actively being written) among the servable ones: a known key format, an
+abstraction whose directory exists and a serving menu mode (`sizing.SERVING_MENU_MODES`).
+Since V3.6 that includes v3 (spr5 / `capped_pj` / named-abstraction) blueprints; the loader
+still verifies the abstraction id. **No manual promotion step.** The Rust trainer writes to
+`analysis/blueprints_rs/`, which auto-resolution never looks at.
+
+A `GameSession` must be built with `**game_session.session_kwargs(db)` so its keys and
+buckets match the blueprint it serves (the API does this once at startup).
 
 ### `game/` — transport-agnostic live-hand engine
 
@@ -456,6 +464,35 @@ python tests/run_evaluation.py --samples 1000      # active blueprint
 ```
 
 Results are in milli-big-blinds per hand (mbb/hand); lower is better.
+
+### Resumable solver-menu comparisons
+
+`scripts/river_menu_match.py --resume` resumes only complete hands. New checkpoints
+carry `policy_identity` from `evaluation/policy_identity.py`: conservative Python
+and Rust source hashes, the loaded Rust extension binary, committed SQLite
+blueprint contents (including WAL), abstraction tables/centroids and active mmap
+caches, effective policy settings, and runtime/dependency versions and architecture. Additional `ALLIN_*`
+values are hashed rather than recorded in plaintext. Blueprints must be quiescent
+throughout a run. This intentionally refuses some harmless source/config changes
+rather than risk mixing policies.
+
+A checkpoint missing this identity, or differing in identity/configuration, is
+rejected. Keep historical results unchanged and start a fresh run; do not relabel
+an old four-file fingerprint as verified. Compare identities within each seed
+group before aggregating. Historical V3.9 results retain their original, weaker
+provenance; the review found no evidence that the completed run mixed policies.
+
+### LBR must follow the live response path
+
+A custom bet that clamps to ONE real bracket does not set live pending translation.
+Its missing/zero-legal-mass strategy uses the passive fallback (fold/call equally
+when facing a bet). A genuine MULTI-bracket blend instead routes an untrained
+bracket's weight to fold. LBR pricing, execution and belief updates share
+`LBREvaluator._response_probs` so these cases cannot disagree. Preserve both
+singleton and multi-bracket regressions when changing translation. Older LBR
+numbers that modeled missing single brackets as certain folds are superseded;
+V3.8's deferred powered comparison must use the corrected evaluator. This LBR fix
+does not change the live bot or the live-session V3.9 match estimator.
 
 ---
 

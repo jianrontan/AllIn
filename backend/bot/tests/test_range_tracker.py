@@ -269,14 +269,13 @@ def test_opponent_read_groups_combos():
 
 
 def test_public_view_json_serializable():
-    """public_view() is what the API actually returns (incl. botRead derived
-    from the live tracker); it must be JSON-clean -- no numpy scalars leaking
+    """public_view() is what the API actually returns (incl. the completed-hand
+    botRead); it must be JSON-clean -- no numpy scalars leaking
     from confidence/top-hand probs. to_dict()'s round-trip is tested above; this
     guards the DIFFERENT, untested API-response path."""
     import json
     s = GameSession.new('pv', 'pv', strategy_fn=_stub_strategy_fn)
-    # Play a few human/bot actions so the tracker has observed + (likely) a
-    # street has been revealed -> botRead.topHands is populated.
+    # Play a few human actions so the private tracker has observed decisions.
     guard = 0
     while s.data['status'] == 'in_hand' and guard < 8:
         if s.is_human_turn():
@@ -290,11 +289,83 @@ def test_public_view_json_serializable():
     view = s.public_view()
     # Must serialize without a "not JSON serializable" TypeError.
     json.dumps(view)
-    if view['botRead'] is not None:
+    if s.data['status'] != 'hand_over':
+        assert 'botRead' not in view
+    elif view['botRead'] is not None:
         assert isinstance(view['botRead']['confidence'], float)
         for th in view['botRead']['topHands']:
             assert isinstance(th['prob'], float)
     print("PASS test_public_view_json_serializable")
+
+
+def test_public_view_does_not_reveal_private_range_blockers():
+    """Changing only the bot's hidden cards must not change a debug-off response.
+
+    The different ranks produce different private reads even before a bet;
+    the same-rank hands with different suits also do so on flush-relevant boards.
+    Exercise both human seats on every street so neither rank nor flush-blocker
+    information can escape through the public read.
+    """
+    import copy
+    from src.game.game_session import _BOARD_COUNT
+
+    for human_seat in (0, 1):
+        for street in range(4):
+            s = GameSession.new('private-read', 'public-player', strategy_fn=uniform_fn)
+            d = s.data
+            d.update(human_seat=human_seat, street=street,
+                     community=['H4', 'H5', 'C6', 'D7', 'H8'])
+            d['p0_cards' if human_seat == 0 else 'p1_cards'] = ['HA', 'DK']
+            views, private_reads = [], []
+            for bot_hand in (['H2', 'D3'], ['C2', 'S3'], ['HT', 'DJ']):
+                d['p1_cards' if human_seat == 0 else 'p0_cards'] = bot_hand
+                tracker = RangeTracker(bot_hand, s.cards)
+                tracker.reveal(d['community'][:_BOARD_COUNT[street]])
+                d['opp_range'] = tracker.to_dict()
+                # Debug can intentionally contain private information; botRead
+                # must be absent even before the API removes this separate field.
+                d['bot_debug'] = [{'privateHole': list(bot_hand)}]
+                before = copy.deepcopy(d)
+                private_reads.append(s.opponent_read(6))
+                view = s.public_view()
+                assert 'botRead' not in view
+                assert view['botCards'] is None
+                view.pop('botDebug')             # production debug-off response
+                views.append(view)
+                assert d == before, 'export must not alter the private tracker/state'
+                assert s._load_range().hero_hole == tuple(bot_hand)
+            assert private_reads[0] != private_reads[2], 'fixture must exercise rank leakage'
+            if street > 0:
+                assert private_reads[0] != private_reads[1], 'fixture must exercise suit leakage'
+            assert views[0] == views[1] == views[2], (human_seat, street)
+    print("PASS test_public_view_does_not_reveal_private_range_blockers")
+
+
+def test_public_view_keeps_completed_hand_read():
+    """Once cards are revealed, the final private read can be shown safely."""
+    import json
+    s = GameSession.new('completed-read', 'public-player', strategy_fn=uniform_fn)
+    s.apply_action('fold')
+    assert s.data['status'] == 'hand_over'
+    expected = s.opponent_read(6)
+    view = s.public_view()
+    assert view['botCards'] is not None
+    assert expected is not None and view['botRead'] == expected
+    json.dumps(view)
+    s.start_next_hand()
+    assert 'botRead' not in s.public_view()
+    print("PASS test_public_view_keeps_completed_hand_read")
+
+
+def test_debug_view_shows_mid_hand_read():
+    """With the debug overlay (whose botDebug trace already exposes the bot's hand
+    bucket) the mid-hand read is shown; without it, never."""
+    s = GameSession.new('debug-read', 'debug-player', strategy_fn=uniform_fn)
+    assert s.data['status'] == 'in_hand'
+    assert 'botRead' not in s.public_view()
+    view = s.public_view(debug=True)
+    assert view['botRead'] is not None and view['botRead'] == s.opponent_read(6)
+    print("PASS test_debug_view_shows_mid_hand_read")
 
 
 def test_gamesession_reveal_removes_board_combos():
@@ -330,6 +401,38 @@ def test_hero_equity_nuts_is_one():
     eq = t.hero_equity(['HA', 'HK'], board)
     assert eq == 1.0, eq
     print("PASS test_hero_equity_nuts_is_one")
+
+
+def test_hero_equity_batch_matches_loop():
+    """The allin_core batch path (with its cached win/tie table) gives the pure-Python
+    loop's equity on every street, for repeated weights on one spot (cache hits), a
+    single live hand, and falls back to the loop on a repeated card."""
+    import random
+    from src.game import range_tracker as rt
+    if rt._RANK_BATCH is None:
+        print("SKIP test_hero_equity_batch_matches_loop (allin_core not built)")
+        return
+    rng = random.Random(3)
+    for t_ in range(16):
+        deck = list(rt._FULL_DECK)
+        rng.shuffle(deck)
+        hero, board = deck[:2], deck[2:2 + (0, 3, 4, 5)[t_ % 4]]
+        t = RangeTracker(tuple(hero), CARDS)
+        for rep in range(2):
+            t.w = np.array([rng.random() if rng.random() < 0.6 else 0.0 for _ in t.hands])
+            if rep and t_ % 3 == 0:
+                t.w[:] = 0.0
+                t.w[rng.randrange(len(t.w))] = 1.0
+            fast = t.hero_equity(hero, board)
+            saved, rt._RANK_BATCH = rt._RANK_BATCH, None
+            try:
+                slow = t.hero_equity(hero, board)
+            finally:
+                rt._RANK_BATCH = saved
+            assert abs(fast - slow) < 1e-12, (hero, board, fast, slow)
+    t = RangeTracker(('CQ', 'SQ'), CARDS)            # hero card also on the board
+    assert 0.0 <= t.hero_equity(['CQ', 'SQ'], ['HK', 'SQ', 'D7', 'C2']) <= 1.0
+    print("PASS test_hero_equity_batch_matches_loop")
 
 
 def _hand_index(tracker, a, b):
@@ -422,7 +525,7 @@ def test_bucket_cache_shared_across_trackers():
     t1.reveal(board)
     t1._buckets(1, board)
     assert len(_PF_BUCKET_CACHE) == 1326, "preflop map fills all combos once"
-    assert tuple(board) in _POSTFLOP_BUCKET_CACHE
+    assert _rt._postflop_cache_key(CARDS, tuple(board)) in _POSTFLOP_BUCKET_CACHE
     n_boards = len(_POSTFLOP_BUCKET_CACHE)
 
     t2 = RangeTracker(('C7', 'C8'), CARDS)           # different hero, same board
@@ -468,12 +571,38 @@ def test_bucket_cache_lru_bound():
             t.reveal(b)
             t._buckets(1, b)
         assert len(_POSTFLOP_BUCKET_CACHE) == 3, len(_POSTFLOP_BUCKET_CACHE)
-        assert tuple(boards[-1]) in _POSTFLOP_BUCKET_CACHE      # newest kept
-        assert tuple(boards[0]) not in _POSTFLOP_BUCKET_CACHE   # oldest evicted
+        key = lambda b: _rt._postflop_cache_key(CARDS, tuple(b))
+        assert key(boards[-1]) in _POSTFLOP_BUCKET_CACHE        # newest kept
+        assert key(boards[0]) not in _POSTFLOP_BUCKET_CACHE     # oldest evicted
     finally:
         _rt._POSTFLOP_BUCKET_MAX_BOARDS = old_cap
         _clear_bucket_caches()
     print("PASS test_bucket_cache_lru_bound")
+
+
+def test_bucket_cache_separates_abstractions():
+    """Two abstractions in one process (a v2 and a v3 tracker) must each get their
+    own buckets on the same board, not whichever filled the cache first."""
+    class _Cards:
+        def __init__(self, adir, offset):
+            self.postflop = type('P', (), {'dir': adir})()
+            self.offset = offset
+
+        def get_bucket(self, hole, board):
+            return CARDS.get_bucket(hole, board) if board is None else self.offset
+
+    _clear_bucket_caches()
+    board = ['SQ', 'SJ', 'ST']
+    a = RangeTracker(('HA', 'DK'), _Cards('/tmp/abs_root', 1))
+    b = RangeTracker(('HA', 'DK'), _Cards('/tmp/abs_v3', 2))
+    for t in (a, b):
+        t.reveal(board)
+    _, sa = a._buckets(1, board)
+    _, sb = b._buckets(1, board)
+    assert {x for x in sa if x is not None} == {1}
+    assert {x for x in sb if x is not None} == {2}
+    _clear_bucket_caches()
+    print("PASS test_bucket_cache_separates_abstractions")
 
 
 def test_observe_solved_per_hand_update():
@@ -499,6 +628,7 @@ def test_observe_solved_per_hand_update():
 
 TESTS = [
     test_observe_solved_per_hand_update,
+    test_hero_equity_batch_matches_loop,
     test_initial_hand_count,
     test_reveal_card_removal,
     test_uniform_model_no_confidence_loss,
@@ -513,6 +643,9 @@ TESTS = [
     test_read_group_label,
     test_opponent_read_groups_combos,
     test_public_view_json_serializable,
+    test_public_view_does_not_reveal_private_range_blockers,
+    test_public_view_keeps_completed_hand_read,
+    test_debug_view_shows_mid_hand_read,
     test_hero_equity_nuts_is_one,
     test_hero_equity_dominated_is_zero,
     test_equity_action_mapping,
@@ -521,6 +654,7 @@ TESTS = [
     test_bucket_cache_shared_across_trackers,
     test_bucket_cache_warm_equals_cold_for_observe,
     test_bucket_cache_lru_bound,
+    test_bucket_cache_separates_abstractions,
 ]
 
 if __name__ == '__main__':

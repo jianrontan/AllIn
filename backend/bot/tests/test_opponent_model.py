@@ -21,9 +21,23 @@ from src.exploitation.opponent_model import HumanModel
 from src.storage.blueprint_db import BlueprintDB
 
 _HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_MODEL_DIR = os.path.join(_HERE, 'analysis', 'opponent_models')
-_DB = os.path.join(_HERE, 'analysis', 'blueprints', 'snapshots', 'snap_52500000.db')
+_MODEL_DIR = os.environ.get('ALLIN_OPPONENT_MODEL_DIR') or os.path.join(
+    _HERE, 'analysis', 'opponent_models')
+# The models were fit under the 30/24/10 abstraction: the June snapshot, or the served v2
+# blueprint (same abstraction) when the snapshot is absent.
+_DB = next((p for p in (
+    os.path.join(_HERE, 'analysis', 'blueprints', 'snapshots', 'snap_52500000.db'),
+    os.path.join(_HERE, 'analysis', 'blueprints', 'blueprint_final_v2.db'))
+    if os.path.exists(p)), None)
+
+
 _XY = '2a1a069d-d241-4e3f-9321-418ebf516c47'        # XYyyyy: verified preflop over-limper
+
+
+def _artifacts_present():
+    # Needs the known player's own fitted model too (git-ignored; CI has only the population).
+    return (bool(_DB) and os.path.exists(os.path.join(_MODEL_DIR, 'model_population.json'))
+            and os.path.exists(os.path.join(_MODEL_DIR, f'model_built_{_XY}.json')))
 _LEGAL = ('fold', 'call', 'bet_small', 'bet_medium', 'bet_large', 'bet_xlarge')   # preflop open menu
 _KEY = 'pf_8_ip_'                                   # XYyyyy limps ~always here; GTO raises ~18%
 
@@ -39,8 +53,8 @@ def _valid(v):
 
 
 def run():
-    if not (os.path.exists(_DB) and os.path.exists(os.path.join(_MODEL_DIR, 'model_population.json'))):
-        print("  SKIP: opponent-model artifacts / snapshot DB not present")
+    if not _artifacts_present():
+        print("  SKIP: opponent-model artifacts / 30-24-10 blueprint not present")
         return True
     db = BlueprintDB(_DB, read_only=True)
     hm = HumanModel(_MODEL_DIR, db)
@@ -78,8 +92,46 @@ def run():
 
 
 def test_human_model():
+    if not _artifacts_present():
+        import pytest
+        pytest.skip(f'needs {_MODEL_DIR}/model_population.json, the known player\'s '
+                    'model_built file and a 30/24/10 blueprint (set ALLIN_OPPONENT_MODEL_DIR)')
     assert run()
 
 
+class _CountingDB:
+    """A stand-in blueprint that counts reads (pf_7* keys are untrained)."""
+    def __init__(self):
+        self.reads = 0
+
+    def get_average_strategy(self, key):
+        self.reads += 1
+        return None if key.startswith('pf_7') else {'fold': .3, 'call': .5, 'raise_medium': .2}
+
+
+def test_lookup_memos_match_and_reuse():
+    """The serve-time memos (blueprint char-dist per db, one estimate fn per player) return
+    exactly the uncached values, and a repeat lookup reads nothing new. No artifacts needed."""
+    from src.exploitation import opponent_model as om
+    db = _CountingDB()
+    hm = HumanModel.__new__(HumanModel)
+    hm.db, hm.alpha_player, hm.alpha_pop, hm.min_player_hands = db, 10.0, 160.0, 100
+    hm._cd_fns, hm.players, hm._player_hands = {}, {}, {}
+    hm.pop_levels = om._player_levels({'pf_3_ip_s': {'f': 7, 'c': 3}})
+    fn = hm.chardist_for('unknown-player')
+    assert hm.chardist_for(None) is fn                  # unknown players share the population fn
+    keys = ['pf_3_ip_s', 'pf_5_oop_', 'pf_7_ip_c']
+    first = [fn(k) for k in keys]
+    reads = db.reads
+    assert [fn(k) for k in keys] == first and db.reads == reads
+    empty = {r: {} for r in om._RUNGS}
+    for k, got in zip(keys, first):
+        pop = om.estimate(hm.pop_levels, k, om._bp_chardist(db, k), hm.alpha_pop)
+        assert got == om.estimate(empty, k, pop, hm.alpha_player), k
+        assert om.bp_chardist_cached(db, k) == om._bp_chardist(db, k), k
+    assert om.bp_chardist_cached(None, 'pf_3_ip_s') is None
+
+
 if __name__ == '__main__':
+    test_lookup_memos_match_and_reuse()
     sys.exit(0 if run() else 1)

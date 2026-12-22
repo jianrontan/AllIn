@@ -33,11 +33,17 @@ const parseKey = (text) => {
     }
     if (rest.length >= 4 && (rest[1] === 'ip' || rest[1] === 'oop')
         && ['flop', 'turn', 'river'].includes(rest[2])) {
-        // postflop: {bucket}_{strength}_{position}_{street}_{pattern}
+        // postflop: {bucket}_{strength}_{position}_{street}[_r{spr}][_t{tags}]_{pattern}
+        // (the SPR band and history tags are on v3 keys only; pattern chars never
+        // start with 'r' or 't').
         const strength = Number(rest[0]);
         if (Number.isInteger(strength)) {
-            return { street: rest[2], bucket, strength, position: rest[1],
-                pattern: rest.slice(3).join('_') };
+            const tail = rest.slice(3);
+            let spr = null, tags = null;
+            if (tail.length > 1 && /^r\d+$/.test(tail[0])) spr = Number(tail.shift().slice(1));
+            if (tail.length > 1 && /^t[nio]*$/.test(tail[0])) tags = tail.shift().slice(1);
+            return { street: rest[2], bucket, strength, position: rest[1], spr, tags,
+                pattern: tail.join('_') };
         }
     }
     return null;
@@ -51,6 +57,8 @@ function KeyExplorer() {
     const [strength, setStrength] = useState(4);
     const [position, setPosition] = useState('ip');
     const [pattern, setPattern] = useState('');
+    const [spr, setSpr] = useState(3);          // v3 keys: street-start SPR band
+    const [tags, setTags] = useState('');       // v3 keys: last bettor per earlier street
     const [keyText, setKeyText] = useState('pf_9_ip_');
 
     const [result, setResult] = useState(null);
@@ -68,10 +76,24 @@ function KeyExplorer() {
         return () => { alive = false; };
     }, []);
 
-    const composeKey = (s, b, st, pos, pat) =>
+    // The served blueprint's key layout (/api/abstractions keyFormat): v3 postflop keys
+    // add the street-start SPR band (`r{spr}`) and the last bettor of each earlier
+    // street (`t{tags}`, most recent first); v2 keys have neither.
+    const kf = abstractions?.keyFormat || {};
+    const sprOn = (s) => (kf.sprStreets || []).includes(s);
+    const tagLen = (s) => (kf.tagCounts || {})[s] || 0;
+    const fitTags = (t, s) => {
+        const n = tagLen(s);
+        return (String(t || '').replace(/[^nio]/g, '') + 'n'.repeat(n)).slice(0, n);
+    };
+    const tagLabel = (s, i) =>
+        (s === 'turn' && i === 0 ? 'Last bettor on the flop' : 'Last bettor preflop');
+
+    const composeKey = (s, b, st, pos, pat, sp, tg) =>
         s === 'preflop'
             ? `${b}_${pos}_${pat}`
-            : `${b}_${st}_${pos}_${s}_${pat}`;
+            : `${b}_${st}_${pos}_${s}${sprOn(s) ? `_r${sp}` : ''}`
+              + `${tagLen(s) ? `_t${tg}` : ''}_${pat}`;
 
     // Postflop bucket count is per-street (e.g. 30 flop / 24 turn / 10 river for v2, served by
     // /api/abstractions from the live centroids -- the literal K is whatever they define), so a
@@ -106,12 +128,16 @@ function KeyExplorer() {
         }
         const buckets = bucketsForStreet(s);
         if (buckets.length && st > buckets.length - 1) st = buckets.length - 1;
+        const sp = next.spr ?? spr;
+        const tg = fitTags(next.tags ?? tags, s);
+        if (next.spr !== undefined) setSpr(next.spr);
+        if (tg !== tags) setTags(tg);
         if (next.street !== undefined) setStreet(next.street);
         if (next.bucket !== undefined || b !== bucket) setBucket(b);
         if (next.strength !== undefined || st !== strength) setStrength(st);
         if (next.position !== undefined) setPosition(next.position);
         if (next.pattern !== undefined || pat !== pattern) setPattern(pat);
-        setKeyText(composeKey(s, b, st, pos, pat));
+        setKeyText(composeKey(s, b, st, pos, pat, sp, tg));
     };
 
     // Clamp a parsed key into a LEGAL, in-vocabulary key (the same guards the
@@ -134,8 +160,10 @@ function KeyExplorer() {
         }
         const allowed = p.street === 'preflop' ? PREFLOP_CHARS : POSTFLOP_CHARS;
         const pat = [...(p.pattern || '')].filter((c) => allowed.has(c)).join('');
+        const maxSpr = Math.max(0, (kf.sprBuckets || []).length - 1);
+        const sp = Math.min(Math.max(Number.isInteger(p.spr) ? p.spr : 3, 0), maxSpr);
         return { street: p.street, bucket: b, strength: st,
-            position: p.position, pattern: pat };
+            position: p.position, pattern: pat, spr: sp, tags: fitTags(p.tags, p.street) };
     };
 
     // Editable key field: update the text, and if it parses, sync the dropdowns to
@@ -152,6 +180,8 @@ function KeyExplorer() {
         setStrength(c.strength);
         setPosition(c.position);
         setPattern(c.pattern);
+        setSpr(c.spr);
+        setTags(c.tags);
     };
 
     const lookup = async () => {
@@ -160,15 +190,17 @@ function KeyExplorer() {
         const p = parseKey(raw);
         if (!p) {
             setError('Not a valid info-set key. Use the builder above, or match the '
-                + 'format e.g. pf_9_ip_  or  pf_5_4_oop_turn_m.');
+                + `format: ${kf.preflop || '{bucket}_{position}_{pattern}'}  or  `
+                + `${kf.postflop || '{startBucket}_{strength}_{position}_{street}_{pattern}'}.`);
             return;
         }
         // Only ever query a well-formed, legal key; show the normalized form.
         const c = canonicalize(p);
-        const key = composeKey(c.street, c.bucket, c.strength, c.position, c.pattern);
+        const key = composeKey(c.street, c.bucket, c.strength, c.position, c.pattern,
+            c.spr, c.tags);
         setKeyText(key);
         setStreet(c.street); setBucket(c.bucket); setStrength(c.strength);
-        setPosition(c.position); setPattern(c.pattern);
+        setPosition(c.position); setPattern(c.pattern); setSpr(c.spr); setTags(c.tags);
         setError(null);
         setLoading(true);
         setResult(null);
@@ -238,6 +270,33 @@ function KeyExplorer() {
                         </select>
                     </div>
                 )}
+
+                {sprOn(street) && (
+                    <div>
+                        <label className={LABEL}>Stack-to-pot (street start)</label>
+                        <select className={SELECT} value={spr}
+                            onChange={(e) => sync({ spr: Number(e.target.value) })}>
+                            {kf.sprBuckets.map((o) => (
+                                <option key={o.value} value={o.value}>{o.label}</option>
+                            ))}
+                        </select>
+                    </div>
+                )}
+
+                {Array.from({ length: tagLen(street) }).map((_, i) => (
+                    <div key={`tag${i}`}>
+                        <label className={LABEL}>{tagLabel(street, i)}</label>
+                        <select className={SELECT} value={tags[i] || 'n'}
+                            onChange={(e) => sync({
+                                tags: fitTags(tags, street).slice(0, i) + e.target.value
+                                    + fitTags(tags, street).slice(i + 1),
+                            })}>
+                            {kf.tags.map((o) => (
+                                <option key={o.value} value={o.value}>{o.label}</option>
+                            ))}
+                        </select>
+                    </div>
+                ))}
 
                 <div>
                     <label className={LABEL}>Position</label>

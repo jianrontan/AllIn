@@ -1,9 +1,10 @@
+from .keys import history_tags
 # backend/bot/src/cfr/blueprint_trainer.py
 import os
 import random
 from .poker_game import PokerGame, STARTING_STACK
 from .information_set import InformationSet
-from .keys import action_char as _action_char, make_info_set_key
+from .keys import action_char as _action_char, make_info_set_key, spr_bucket, KEY_FORMATS
 from ..bot.game_adapter import GameAdapter
 
 
@@ -24,8 +25,12 @@ class BlueprintTrainer:
     Blueprint CFR Trainer with Monte Carlo CFR+ (External Sampling) and stack constraints.
     """
 
-    def __init__(self, menu_mode='control'):
+    def __init__(self, menu_mode='control', key_format='v2'):
         """
+        key_format : 'v2' (default, the served key format) or 'spr5' (Phase 6: an
+                    SPR bucket on flop/turn keys, see cfr/keys.spr_bucket). Stamped
+                    into the DB metadata only when not 'v2' (absent = 'v2', so v2
+                    blueprints stay byte-identical) and resume-guarded.
         menu_mode : 'control' (default) trains on the current postflop menu with the
                     voluntary all-in node (byte-identical to before -- the A/B
                     baseline). 'capped' trains the Fix-#4 redesign: the 5-size capped
@@ -38,6 +43,9 @@ class BlueprintTrainer:
                     single/parallel mode guard).
         """
         self.menu_mode = menu_mode
+        if key_format not in KEY_FORMATS:
+            raise ValueError(f"key_format must be one of {KEY_FORMATS}, got {key_format!r}")
+        self.key_format = key_format
         self.info_sets = {}
         # Keys created/mutated since the last checkpoint. Checkpoints persist
         # only these (every visited info set is mutated -- regrets or strategy --
@@ -58,17 +66,11 @@ class BlueprintTrainer:
         # round (see parallel_trainer.merge_round). Single-thread keeps it True
         # so its behaviour is unchanged / bit-identical.
         self.discount_enabled = True
-        from ..abstractions.sizing import postflop_menu_for, is_capped_mode
-        if menu_mode == 'control':
-            self.game = PokerGame()                  # default menu + voluntary all-in
-        elif is_capped_mode(menu_mode):              # 'capped' | 'capped_no2'
-            self.game = PokerGame(postflop_menu=postflop_menu_for(menu_mode),
-                                  voluntary_allin=False)
-        else:
-            raise ValueError(
-                f"menu_mode must be 'control', 'capped', or 'capped_no2', "
-                f"got {menu_mode!r}")
-        self.game_adapter = GameAdapter()
+        from ..abstractions.sizing import MENU_MODES, game_kwargs
+        if menu_mode not in MENU_MODES:
+            raise ValueError(f"menu_mode must be one of {MENU_MODES}, got {menu_mode!r}")
+        self.game = PokerGame(**game_kwargs(menu_mode))
+        self.game_adapter = GameAdapter(key_format=key_format)
         self.deck = self.create_deck()
 
         # Discount exponents (Linear-CFR-style; cf. Brown & Sandholm 2019).
@@ -95,8 +97,9 @@ class BlueprintTrainer:
         # NOT a code bug (the parallel gamma-clock was audited clean; H1 averaging is
         # correct -- Kuhn-verified in tests/h1_kuhn_check.py). A less aggressive discount
         # retains the earlier, more-mixed play. ===> CHANGED 2026-06-14 to gamma = 1.0
-        # (true Linear-CFR) for the next retrain, so the average is a stable uniform
-        # time-average rather than recent-weighted -- the tail should flatten (BR-sweep to
+        # (true Linear-CFR) for the next retrain: iteration t then weighs ~t (linear, less
+        # recent-weighted than gamma=2's t**2; a uniform average would be gamma=0) -- the
+        # tail should flatten (BR-sweep to
         # confirm; still serve the BEST snapshot). Override per-run with --gamma. See
         # analysis/training_curve + the U-curve probe (2026-06-10).
         self.gamma = 1.0
@@ -161,6 +164,7 @@ class BlueprintTrainer:
                                  _final_pot=state['pot'],
                                  _p0_total=p0_inv + state['c'][0])
 
+        street_patterns = ['', '', '', '']
         for _ in range(60):
             if street > 3 or g.is_terminal(history, street):
                 return term(street, st)
@@ -174,13 +178,16 @@ class BlueprintTrainer:
                 p1_inv += st['c'][1]
                 p0_stack = STARTING_STACK - p0_inv
                 p1_stack = STARTING_STACK - p1_inv
+                street_patterns[street] = pat
                 spot, street, history, pat = st['pot'], street + 1, [], ''
                 st = g.init_node_state(street, spot)
                 continue
             pos = 'ip' if cp == 0 else 'oop'
             pf = self._p0_preflop if cp == 0 else self._p1_preflop
             strength = self._postflop_strength(cp, street, comm) if street > 0 else None
-            key = make_info_set_key(street, pos, pf, strength, pat)
+            key = make_info_set_key(street, pos, pf, strength, pat,
+                                    spr_bucket(self.key_format, street, spot), key_format=self.key_format,
+                                    tags=history_tags(self.key_format, street, street_patterns))
             iset = self.info_sets.get(key)
             if iset is None:
                 probs = [1.0 / len(legal)] * len(legal)
@@ -237,7 +244,7 @@ class BlueprintTrainer:
     def cfr(self, p0_cards, p1_cards, community_cards, history,
             street, updating_player, depth=0, iteration=0, starting_pot=None,
             p0_invested=0.0, p1_invested=0.0, bet_pattern='',
-            p0_stack=None, p1_stack=None, st=None):
+            p0_stack=None, p1_stack=None, st=None, street_patterns=('', '', '', '')):
         """
         External-sampling Monte Carlo CFR+ (with Linear-CFR-style regret discounting).
 
@@ -299,7 +306,8 @@ class BlueprintTrainer:
                                 depth + 1, iteration, st['pot'],
                                 p0_invested + p0_this, p1_invested + p1_this,
                                 bet_pattern='',
-                                p0_stack=new_p0_stack, p1_stack=new_p1_stack, st=None)
+                                p0_stack=new_p0_stack, p1_stack=new_p1_stack, st=None,
+                                street_patterns=street_patterns[:street] + (bet_pattern,) + street_patterns[street+1:])
             else:
                 return _terminal_value(street)
 
@@ -309,7 +317,9 @@ class BlueprintTrainer:
         strength = (self._postflop_strength(current_player, street, community_cards)
                     if street > 0 else None)
         info_set_key = make_info_set_key(
-            street, position, preflop_bucket, strength, bet_pattern)
+            street, position, preflop_bucket, strength, bet_pattern,
+            spr_bucket(self.key_format, street, starting_pot), key_format=self.key_format,
+            tags=history_tags(self.key_format, street, street_patterns))
 
         if info_set_key not in self.info_sets:
             self.info_sets[info_set_key] = InformationSet()
@@ -363,7 +373,7 @@ class BlueprintTrainer:
                     street, updating_player,
                     depth + 1, iteration, starting_pot,
                     p0_invested, p1_invested, next_pattern,
-                    new_p0_stack, new_p1_stack, st=child_st))
+                    new_p0_stack, new_p1_stack, st=child_st, street_patterns=street_patterns))
 
             # Convert to the acting player's own perspective for regret matching.
             sign = 1.0 if current_player == 0 else -1.0
@@ -427,7 +437,7 @@ class BlueprintTrainer:
                 street, updating_player,
                 depth + 1, iteration, starting_pot,
                 p0_invested, p1_invested, next_pattern,
-                new_p0_stack, new_p1_stack, st=child_st)
+                new_p0_stack, new_p1_stack, st=child_st, street_patterns=street_patterns)
 
     def _run_iteration(self, actual_iteration):
         """One MCCFR+ iteration: deal a hand, set up the per-iteration bucket
@@ -561,7 +571,7 @@ class BlueprintTrainer:
         # write cost is O(touched) instead of O(all). Guarded by
         # tests/test_checkpoint_dirty.py (DB == in-memory) + the seed-compare.
         dirty = {k: self.info_sets[k] for k in self._dirty if k in self.info_sets}
-        db.save_checkpoint(dirty, {
+        meta = {
             'total_iterations': iteration + 1,
             'alpha': self.alpha,
             'gamma': self.gamma,
@@ -571,7 +581,12 @@ class BlueprintTrainer:
             # Lifetime EV accumulators so the cumulative mean survives a resume.
             'ev_sum': self.ev_sum,
             'ev_count': self.ev_count,
-        })
+        }
+        if self.key_format != 'v2':
+            # Key format (absent = 'v2'): readers build keys in the blueprint's own
+            # format, and resume refuses a mismatch.
+            meta['key_format'] = self.key_format
+        db.save_checkpoint(dirty, meta)
         self._dirty.clear()
         print(f"Checkpoint: {len(dirty)} info sets written "
               f"({len(self.info_sets)} total) at iteration {iteration + 1}")
@@ -637,5 +652,19 @@ class BlueprintTrainer:
                 f"action abstractions (5-size + emergent all-in vs 4-size + voluntary "
                 f"all-in) and produce incompatible info-set keys. Resume with "
                 f"menu_mode={stored_menu!r}, or start a fresh run.")
+        stored_kf = db.get_metadata('key_format', 'v2')
+        if stored_kf != self.key_format:
+            raise ValueError(
+                f"Resume key-format mismatch: this blueprint uses key_format="
+                f"{stored_kf!r}, but the run is configured for {self.key_format!r}. "
+                f"The formats build different info-set keys. Resume with "
+                f"key_format={stored_kf!r}, or start a fresh run.")
+        # The Python trainer buckets with the root (v2) abstraction only; a
+        # blueprint stamped with another abstraction (Rust CLI) must not continue here.
+        from ..abstractions.abstraction_set import (
+            ROOT, check_resume, abstraction_id)
+        check_resume(db.get_metadata('abstraction', None),
+                     db.get_metadata('abstraction_id', None),
+                     {'abstraction_id': abstraction_id(ROOT)}, 'BlueprintTrainer')
         print(f"Resumed: {len(self.info_sets)} info sets, continuing from iteration {start_iteration}")
         return start_iteration

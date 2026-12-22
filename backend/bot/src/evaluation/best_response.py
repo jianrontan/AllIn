@@ -63,11 +63,13 @@ off-tree complement that probes exactly that. Treat this number as "exploitabili
 reachable within the betting abstraction": good for tracking convergence and
 comparing blueprints, but do not over-claim it as the true game-theoretic value.
 """
+
+from ..cfr.keys import history_tags
 import random
 import numpy as np
 
 from ..cfr.poker_game import PokerGame, STARTING_STACK
-from ..cfr.keys import action_char, make_info_set_key
+from ..cfr.keys import action_char, make_info_set_key, spr_bucket
 from ..abstractions.card_abstractions import CardAbstraction
 from ..abstractions.hand_evaluator import HandEvaluator
 # Exact range-vs-range showdown + per-board precompute live in a shared kernel so
@@ -79,6 +81,9 @@ from .showdown_kernel import (
 
 class BestResponseEvaluator:
     def __init__(self, blueprint_db, seed=None, menu_mode=None, purify_threshold=0.0):
+        from ..cfr.keys import require_key_format
+        self.key_format = require_key_format(
+            blueprint_db, ('v2', 'spr5', 'spr5a'), 'BestResponseEvaluator') or 'v2'
         self.db = blueprint_db
         # Strategy purification of the (villain) blueprint before the BR walk -- the
         # A/B knob for the purification experiment. 0.0 = off (default). The hero then
@@ -91,16 +96,13 @@ class BestResponseEvaluator:
         # pre-stamp DB); 'control'/'capped' force it. BR is otherwise menu-agnostic
         # -- it walks game.get_legal_actions and groups by blueprint key -- so the
         # only thing that needs the menu is the PokerGame it walks.
-        from ..abstractions.sizing import (
-            db_menu_mode, postflop_menu_for, is_capped_mode)
+        from ..abstractions.sizing import db_menu_mode, game_kwargs
         mm = menu_mode or db_menu_mode(blueprint_db)
-        if is_capped_mode(mm):                        # 'capped' | 'capped_no2'
-            self.game = PokerGame(postflop_menu=postflop_menu_for(mm),
-                                  voluntary_allin=False)
-        else:
-            self.game = PokerGame()
+        self.game = PokerGame(**game_kwargs(mm))
         self.menu_mode = mm
-        self.cards = CardAbstraction()
+        # Bucket with the abstraction the blueprint was trained on.
+        from ..abstractions.abstraction_set import resolve_abstraction_dir
+        self.cards = CardAbstraction(resolve_abstraction_dir(blueprint_db, 'best response'))
         self.evaluator = HandEvaluator()
         # Keep the raw seed (not just the RNG) so the serial and parallel paths can
         # both derive the SAME board list from it -> identical results either way.
@@ -164,14 +166,19 @@ class BestResponseEvaluator:
         return showdown_measure(ba, rv, final_pot, hero_total)
 
     @staticmethod
-    def _accumulate_gain(gain_acc, street, ba, gain):
+    def _accumulate_gain(gain_acc, street, ba, gain, hero_seat):
         """Add per-hero-hand BR gain into gain_acc[(street, bucket)] -- bucket = the
-        hero hand's fine preflop bucket (street 0) else its strength bucket. The leak
-        attribution: which (street, bucket) the exploiter extracts the most from."""
+        hero hand's fine preflop bucket (street 0) else its strength bucket -- and the
+        per-seat street total into gain_acc[('seat', hero_seat, street)]. `gain` is
+        already weighted by the hero's blueprint reach, so summed over every hero node
+        it equals the BR value minus the blueprint's value (the telescoping identity),
+        in the same measure units as the BR vector."""
         buckets = np.asarray(ba['pf'] if street == 0 else ba['strg'][street])
         for bk in np.unique(buckets):
             key = (street, bk.item() if hasattr(bk, 'item') else bk)
             gain_acc[key] = gain_acc.get(key, 0.0) + float(gain[buckets == bk].sum())
+        sk = ('seat', hero_seat, street)
+        gain_acc[sk] = gain_acc.get(sk, 0.0) + float(gain.sum())
 
     def _board_value(self, hero_seat, board, ba, br_streets=None, gain_acc=None):
         """
@@ -206,20 +213,24 @@ class BestResponseEvaluator:
         # ~thousands. _restricted_probs is still separately cached by (key, legal).
         key_cache = {}
 
-        def probs_matrix(street, pattern, legal, pos):
+        def probs_matrix(street, pattern, legal, pos, starting_pot, patterns):
             """[H, n_legal] blueprint probs per hand at `pos`, grouped by key. (Used
             for the villain split, and for the hero when it plays the blueprint -- a
             restricted-BR off-street node or the gain-logging baseline.)"""
             mat = np.empty((H, len(legal)))
+            # spr5: flop/turn keys carry the street-start SPR bucket (None otherwise).
+            spr = spr_bucket(self.key_format, street, starting_pot)
+            tags = history_tags(self.key_format, street, patterns)   # constant per node
             for gi, (mask, rep) in enumerate(ba['groups'][street]):
-                kc = (street, gi, pattern, pos)
+                kc = (street, gi, pattern, pos, spr, tags)
                 key = key_cache.get(kc)
                 if key is None:
                     if street == 0:
                         key = make_info_set_key(0, pos, pf[rep], None, pattern)
                     else:
                         key = make_info_set_key(
-                            street, pos, pf[rep], strg[street][rep], pattern)
+                            street, pos, pf[rep], strg[street][rep], pattern, spr,
+                            key_format=self.key_format, tags=tags)
                     key_cache[kc] = key
                 mat[mask] = self._restricted_probs(key, legal)
             return mat
@@ -243,7 +254,9 @@ class BestResponseEvaluator:
             return self._showdown_measure(ba, rv, final_pot, hero_total)
 
         def walk(history, street, starting_pot, p0_inv, p1_inv,
-                 p0_stack, p1_stack, pattern, rv, depth):
+                 p0_stack, p1_stack, pattern, rv, depth, hr=None, patterns=('', '', '', '')):
+            # hr: the hero's BLUEPRINT reach per hero hand (only tracked when logging
+            # gains; None otherwise, keeping the scoreboard path unchanged).
             if depth > 50 or street > 3:
                 return terminal_value(history, street, starting_pot, p0_inv, p1_inv, rv)
             if self.game.is_terminal(history, street):
@@ -266,54 +279,61 @@ class BestResponseEvaluator:
                     new_p1_inv = p1_inv + p1_this
                     return walk([], street + 1, new_pot, new_p0_inv, new_p1_inv,
                                 STARTING_STACK - new_p0_inv, STARTING_STACK - new_p1_inv,
-                                '', rv, depth + 1)
+                                '', rv, depth + 1, hr,
+                                patterns[:street] + (pattern,) + patterns[street+1:])
                 return terminal_value(history, street, starting_pot, p0_inv, p1_inv, rv)
 
             legal_t = tuple(legal)
 
-            def child(action, child_rv):
+            def child(action, child_rv, child_hr=None):
                 cost = self.game._action_cost(
                     action, street, history, starting_pot, current_player, p0_inv, p1_inv)
                 nh = history + [action]
                 npat = pattern + action_char(action)
                 if current_player == 0:
                     return walk(nh, street, starting_pot, p0_inv, p1_inv,
-                                p0_stack - cost, p1_stack, npat, child_rv, depth + 1)
+                                p0_stack - cost, p1_stack, npat, child_rv, depth + 1,
+                                child_hr, patterns)
                 return walk(nh, street, starting_pot, p0_inv, p1_inv,
-                            p0_stack, p1_stack - cost, npat, child_rv, depth + 1)
+                            p0_stack, p1_stack - cost, npat, child_rv, depth + 1, child_hr, patterns)
 
             if current_player == hero_seat:
                 # Same villain reach down every hero branch (the hero's action does
                 # not change villain reach), so compute each branch once.
-                vals = [child(a, rv) for a in legal]
+                if gain_acc is None or hr is None:
+                    vals = [child(a, rv) for a in legal]
+                else:
+                    hp = probs_matrix(street, pattern, legal_t, hero_pos, starting_pot, patterns)
+                    vals = [child(a, rv, hr * hp[:, ai]) for ai, a in enumerate(legal)]
                 if br_streets is None or street in br_streets:
                     # Hero best-responds (elementwise max over actions).
                     if gain_acc is None:
                         return np.maximum.reduce(vals)
                     valmat = np.stack(vals, axis=1)            # [H, A]
                     out = valmat.max(axis=1)
-                    hp = probs_matrix(street, pattern, legal_t, hero_pos)
                     gain = out - (valmat * hp).sum(axis=1)     # best - blueprint-weighted
-                    self._accumulate_gain(gain_acc, street, ba, gain)
+                    self._accumulate_gain(gain_acc, street, ba, gain * hr, hero_seat)
                     return out
                 # Restricted: hero plays the BLUEPRINT on this off-target street, so
                 # the value isolates the leak reachable only on its BR streets.
-                hp = probs_matrix(street, pattern, legal_t, hero_pos)
+                if gain_acc is None or hr is None:
+                    hp = probs_matrix(street, pattern, legal_t, hero_pos, starting_pot, patterns)
                 total = np.zeros(H)
                 for ai in range(len(legal)):
                     total = total + vals[ai] * hp[:, ai]
                 return total
 
             # Villain node: split reach by blueprint strategy, sum children.
-            probs = probs_matrix(street, pattern, legal_t, villain_pos)
+            probs = probs_matrix(street, pattern, legal_t, villain_pos, starting_pot, patterns)
             total = np.zeros(H)
             for ai, a in enumerate(legal):
-                total = total + child(a, rv * probs[:, ai])
+                total = total + child(a, rv * probs[:, ai], hr)
             return total
 
         rv0 = np.ones(H)  # unit reach per villain hand; normalise by _COMPATIBLE later
+        hr0 = np.ones(H) if gain_acc is not None else None
         return walk([], 0, 3, 0.0, 0.0,
-                    STARTING_STACK - 1, STARTING_STACK - 2, '', rv0, 0)
+                    STARTING_STACK - 1, STARTING_STACK - 2, '', rv0, 0, hr0)
 
     # ------------------------------------------------------------------
     # Top-level estimate
@@ -338,7 +358,11 @@ class BestResponseEvaluator:
                              log_gain=True, seed=None):
         """Leak attribution run (parallel). Returns the standard exploitability dict
         PLUS `gain` -- a {(street, bucket): summed_gain} dict when log_gain (per-bucket
-        attribution). `br_streets` restricts the hero's BR streets (a set; None=all;
+        attribution, both seats; multiply by `gain_mbb_to` for mbb/hand) and
+        `gain_mbb_by_seat_street` -- {(seat, street): mbb/hand}. Each hero node's gain
+        is weighted by the hero's blueprint reach, so with br_streets=None a seat's
+        street gains sum to its BR minus the blueprint's own value there (both seats
+        together: the exploitability). `br_streets` restricts the hero's BR streets (a set; None=all;
         empty set = pure blueprint -> ~0, a sanity baseline). Same board sampling as
         evaluate_parallel, so a fixed seed gives comparable runs across br_streets."""
         import os
@@ -350,7 +374,7 @@ class BestResponseEvaluator:
         brs = None if br_streets is None else tuple(sorted(br_streets))
         chunks = [boards[i::workers] for i in range(workers)]
         payloads = [(self.db.db_path, self.menu_mode, self.purify_threshold, ch, brs,
-                     log_gain) for ch in chunks if ch]
+                     log_gain, getattr(self.db, 'policy_fallback_path', None)) for ch in chunks if ch]
         b0 = b1 = 0.0
         gain = {}
         with Pool(processes=workers) as pool:
@@ -360,7 +384,13 @@ class BestResponseEvaluator:
                 for k, v in g.items():
                     gain[k] = gain.get(k, 0.0) + v
         res = self._finalize(b0, b1, num_samples)
-        res['gain'] = gain
+        # Measure units -> mbb/hand: a board's BR is sum(vec) / (H * _COMPATIBLE), with
+        # H = C(47, 2) hero hands on every 5-card board; / num_samples; chips -> mbb.
+        to_mbb = 1000.0 / 2.0 / (1081 * _COMPATIBLE * num_samples)
+        res['gain'] = {k: v for k, v in gain.items() if k[0] != 'seat'}
+        res['gain_mbb_by_seat_street'] = {
+            (k[1], k[2]): v * to_mbb for k, v in gain.items() if k[0] == 'seat'}
+        res['gain_mbb_to'] = to_mbb      # multiply a `gain` entry by this for mbb/hand
         return res
 
     @staticmethod
@@ -427,7 +457,8 @@ class BestResponseEvaluator:
         # Split board indices into `workers` contiguous chunks. Each chunk is one
         # task: (db_path, menu_mode, board_sublist).
         chunks = [boards[i::workers] for i in range(workers)]
-        payloads = [(self.db.db_path, self.menu_mode, ch, self.purify_threshold)
+        payloads = [(self.db.db_path, self.menu_mode, ch, self.purify_threshold,
+                     getattr(self.db, 'policy_fallback_path', None))
                     for ch in chunks if ch]
 
         b0 = b1 = 0.0
@@ -450,9 +481,10 @@ def _br_board_chunk(payload):
     """(db_path, menu_mode, boards) -> (seat0_chip_sum, seat1_chip_sum) over the
     chunk. Builds a fresh evaluator per process; menu_mode is forced so a capped
     blueprint is walked on the capped tree even though the worker re-opens the DB."""
-    db_path, menu_mode, boards, purify_threshold = payload
+    db_path, menu_mode, boards, purify_threshold = payload[:4]
+    fallback = payload[4] if len(payload) > 4 else None
     from ..storage.blueprint_db import BlueprintDB
-    db = BlueprintDB(db_path, read_only=True)
+    db = BlueprintDB(db_path, read_only=True, fallback_base_db=fallback)
     try:
         ev = BestResponseEvaluator(db, menu_mode=menu_mode,
                                    purify_threshold=purify_threshold)
@@ -469,9 +501,10 @@ def _br_board_chunk(payload):
 def _attr_board_chunk(payload):
     """(db_path, menu_mode, purify, boards, br_streets_tuple, log_gain) ->
     (seat0_sum, seat1_sum, gain_dict) for the leak-attribution run."""
-    db_path, menu_mode, purify, boards, brs, log_gain = payload
+    db_path, menu_mode, purify, boards, brs, log_gain = payload[:6]
+    fallback = payload[6] if len(payload) > 6 else None
     from ..storage.blueprint_db import BlueprintDB
-    db = BlueprintDB(db_path, read_only=True)
+    db = BlueprintDB(db_path, read_only=True, fallback_base_db=fallback)
     try:
         ev = BestResponseEvaluator(db, menu_mode=menu_mode, purify_threshold=purify)
         br_streets = None if brs is None else set(brs)

@@ -16,8 +16,10 @@ For architecture and internals, see [`CLAUDE.md`](CLAUDE.md).
 
 - **Python 3.12** (the bot, training, API)
 - **Node.js 18+** and npm (the frontend)
-- A trained blueprint DB in `backend/bot/analysis/blueprints/` (you train one in step 3,
-  or drop in an existing `blueprint_*.db`)
+- A blueprint DB in `backend/bot/analysis/blueprints/`: download the served v3 one from the
+  `assets-v3` release (§2), train one (§3), or drop in an existing `blueprint_*.db`
+- Optional: **Rust** via rustup, to build the `allin_core` module (the Rust trainer and a faster
+  hand ranker in live play; everything else runs without it)
 
 ---
 
@@ -35,6 +37,30 @@ npm install
 
 `requirements.txt` includes `hypothesis`, used only by the property tests — it
 is not needed at runtime, but installing everything keeps one command simple.
+
+**Optional, the Rust module** (from the repo root, inside your Python 3.12 virtualenv):
+
+```bash
+pip install maturin
+(cd backend/core-rs && maturin develop --release)
+```
+
+**The served v3 blueprint.** The blueprint DB, the v3 card tables and the aggregate human
+models are too big for git, so they ship as the `assets-v3` GitHub release. Download it and
+install it with the release script, which checks every file against the pinned manifest
+before copying it under `backend/bot/analysis/` (blueprint into `blueprints/`, tables into
+`abstractions/v3/`, models into `opponent_models/v3/`):
+
+```bash
+gh release download assets-v3 --repo jianrontan/AllIn -D /tmp/allin-assets-v3
+python backend/bot/scripts/prepare_v3_release.py install --bundle /tmp/allin-assets-v3 \
+  --manifest-sha256 54a5ba1bfa09aa687af73ddfedcd7aa259ca298cb1853ffc63a67a29303f0f87 \
+  --bot-root backend/bot
+```
+
+To run with the opponent read as production does, also set
+`ALLIN_EXPLOIT=1 ALLIN_OPPONENT_MODEL_DIR=../bot/analysis/opponent_models/v3
+ALLIN_JAM_READ=../bot/analysis/opponent_models/v3/jam_read.json` when starting the API (§4).
 
 ---
 
@@ -233,8 +259,8 @@ cd backend/bot
 #    so you normally never touch it. Prints a table to paste into card_abstractions.py.
 python scripts/compute_preflop_equity.py
 
-# 2) Fit the postflop cluster centroids (prod v1 = 20 flop / 16 turn / 10 river; v2 = 30 / 24 / 10,
-#    dev-served + the assets-v2 prod target — set --buckets accordingly).
+# 2) Fit the postflop cluster centroids (v1 = 20 flop / 16 turn / 10 river; v2 = 30 / 24 / 10;
+#    the served v3 = 30 / 24 / 20 in analysis/abstractions/v3/ — set --buckets accordingly).
 #    Writes analysis/abstractions/postflop_centroids_<street>.npz (commit these).
 python scripts/compute_postflop_buckets.py --street flop  --buckets 20 --situations 3000
 python scripts/compute_postflop_buckets.py --street turn  --buckets 16 --situations 3000
@@ -297,10 +323,11 @@ Go to the **Play** page. You're dealt a hand and play heads-up against the AI.
 - Click an action (check/call/fold or a bet/raise size), or type a **custom
   amount** in the bet box to bet/raise any legal size. Re-raising is **uncapped**
   in live play: you can 5-bet/6-bet+ (any amount, any street) until someone is
-  all-in — the bot answers an all-in with an exact equity-vs-range decision, and a
-  non-jam deep raise with a conservative (call/fold) fallback until the deep-raise
-  solver lands. (Training stays capped at 3 aggressions/street; only the live game
-  is uncapped.) The bot responds automatically and the board advances to showdown.
+  all-in. Preflop, a 5-bet of any size is played as the all-in the v3 blueprint was
+  trained on (it folds, calls or jams there). Beyond the trained cap the bot answers
+  an all-in with an equity-vs-range decision, and a non-jam deep raise with a
+  conservative (call/fold) fallback. (Training stays capped at 3 aggressions/street;
+  only the live game is uncapped.) The bot responds automatically and the board advances to showdown.
 - After a hand ends, deal the next one — the button (who acts first preflop)
   alternates, as in real heads-up.
 
@@ -311,7 +338,8 @@ Go to the **Strategy** page. Two independent tools share it:
   shows the resulting info-set key and the blueprint's strategy (action
   probabilities) for that spot.
 - **Key Explorer** — build an info-set key from dropdowns (bucket / position /
-  street / betting pattern), or paste a key directly, and see the strategy.
+  street / betting pattern, plus SPR and the earlier streets' last bettor for v3
+  keys), or paste a key directly, and see the strategy.
 
 If a spot was never reached in training, the explorer reports "not found" —
 that is a valid answer, not an error; it just means the blueprint has no data
@@ -430,8 +458,10 @@ The property tests can also run under pytest:
 
 `src/config.py:resolve_blueprint_path()` picks the `analysis/blueprints/blueprint_*.db`
 with the **highest training iterations** (that isn't currently being written
-to). Both `blueprint_*.db` and `blueprint_par_*.db` (parallel runs) match, and
-snapshots under `analysis/blueprints/snapshots/` are excluded. So when you finish
+to) among the ones the server can serve: a known key format, a card abstraction whose
+directory exists, and a serving menu mode (v3 blueprints qualify). Both `blueprint_*.db` and `blueprint_par_*.db` (parallel runs)
+match; snapshots under `analysis/blueprints/snapshots/` and anything in
+`analysis/blueprints_rs/` (the Rust trainer's output) are excluded. So when you finish
 a longer run, the API/bot switch to it automatically on restart — no file
 renaming or promotion step.
 
@@ -460,16 +490,16 @@ and the API serves exactly that file, skipping the auto-pick. Set it in the
 
 ```bash
 # set the var, then start the API in the SAME terminal
-export ALLIN_BLUEPRINT_DB=/c/Ron/AllIn/backend/bot/analysis/blueprints/blueprint_par_20260529_002511.db
-cd /c/Ron/AllIn/backend/api
+export ALLIN_BLUEPRINT_DB="$HOME/Projects/AllIn/backend/bot/analysis/blueprints/blueprint_final_v3.db"
+cd ~/Projects/AllIn/backend/api
 python strategy_api.py
 ```
 
 Or scope it to the single command:
 
 ```bash
-cd /c/Ron/AllIn/backend/api
-ALLIN_BLUEPRINT_DB=/c/Ron/AllIn/backend/bot/analysis/blueprints/blueprint_par_20260529_002511.db python strategy_api.py
+cd ~/Projects/AllIn/backend/api
+ALLIN_BLUEPRINT_DB="$HOME/Projects/AllIn/backend/bot/analysis/blueprints/blueprint_final_v3.db" python strategy_api.py
 ```
 
 Three things to know:
@@ -477,10 +507,10 @@ Three things to know:
 - **Read at startup, not per request.** To switch blueprints, change the var and
   **restart** the API.
 - **Same shell only.** `export` applies to that terminal; a new terminal won't have
-  it. To persist across shells, add the `export` line to `~/.bashrc`.
+  it. To persist across shells, add the `export` line to `~/.zshrc`.
 - **Use an absolute path.** The API runs from `backend/api/`, so a relative
-  `analysis/...` path won't resolve. (`/c/...` works; a native `C:\...` path works
-  too if quoted.)
+  `analysis/...` path won't resolve (a relative path is read against the working
+  directory, e.g. `../bot/analysis/...`).
 
 **Verify which blueprint is live:** `curl http://localhost:5000/api/test` reports
 the `blueprint` filename and `iterations`. The API also prints
@@ -488,10 +518,13 @@ the `blueprint` filename and `iterations`. The API also prints
 
 **Clear the pin** (back to auto-resolution): `unset ALLIN_BLUEPRINT_DB`, then restart.
 
-> **Why you often need this:** auto-resolution picks the **highest-iteration** DB.
+> **Why you often need this:** auto-resolution picks the **highest-iteration** servable DB.
 > If an old, abstraction-incompatible blueprint with more iterations is still in
 > `analysis/blueprints/`, it will outrank your fresh current-abstraction run —
-> pin `ALLIN_BLUEPRINT_DB` to force the right one.
+> pin `ALLIN_BLUEPRINT_DB` to force the right one. A v3 (`spr5a` / `capped_pj`) blueprint
+> is served, and both explorers build keys in its format. Exploitation runs on a v3
+> blueprint only with opponent models fit for it (`fit_opponent_models.py --db`, V3.10);
+> models fit for another blueprint are refused and exploitation stays off.
 
 The evaluation harness instead takes the path directly, no env var:
 
@@ -515,7 +548,8 @@ python tests/run_evaluation.py --db analysis/blueprints/blueprint_par_20260529_0
 ## 10. Troubleshooting
 
 - **API says no blueprint / `/api/test` shows none** — you have no
-  `blueprint_*.db` in `backend/bot/analysis/blueprints/`. Train one (step 3) or copy one in.
+  `blueprint_*.db` in `backend/bot/analysis/blueprints/`. Install the v3 release (§2),
+  train one (§3) or copy one in.
 - **`ModuleNotFoundError` when starting the API** — start it from
   `backend/api/` exactly; it adjusts `sys.path` relative to that directory.
 - **Frontend can't reach the API** — confirm the API is on port 5000, or set

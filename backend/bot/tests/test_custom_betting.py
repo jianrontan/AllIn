@@ -26,6 +26,7 @@ def check(name, cond, extra=''):
     else:
         _failed += 1
         print(f"FAIL {name} {extra}")
+    assert cond, f"{name} {extra}"   # fail under pytest too, not just the __main__ count
 
 
 # ---------------------------------------------------------------- engine
@@ -157,6 +158,52 @@ def test_substack_custom_not_snapped_to_allin():
     check('money is still behind (genuinely sub-stack)', d['p0_stack'] > 0, d['p0_stack'])
 
 
+def test_substack_raise_snapped_to_allin_keeps_its_verb():
+    """BUG-036: when no sized raise is legal (the smallest 3-bet costs more than the
+    stack), a SUB-stack custom raise is keyed on the all-in edge 'a' -- but the action
+    log must tell the UI it was a raise, not "All-in", since chips remain behind. A
+    genuine full-stack shove carries no verb."""
+    sess = GameSession.new('s', 'p', strategy_fn=_strat_fn)
+    sess.apply_action(make_custom_action(False, 90))       # SB opens to 45 BB
+    legal = sess.legal_actions()
+    check('no sized raise is legal for the BB',
+          not any(a.startswith(('bet_', 'raise_')) for a in legal), legal)
+    sess.apply_action(make_custom_action(True, 180))       # BB raises to 90 BB: 10 BB behind
+    d = sess.data
+    entry = d['action_log'][-1]
+    check('keyed on the all-in edge (grid action kept for replay)',
+          entry['action'] == 'allin' and d['bet_pattern'][-1] == 'a', (entry, d['bet_pattern']))
+    check('chips remain behind', d['p1_stack'] > 0, d['p1_stack'])
+    check('log says it was a raise', entry.get('verb') == 'raise', entry)
+    view_entry = sess.public_view()['actionLog'][-1]
+    check('public view passes the verb to the UI', view_entry.get('verb') == 'raise', view_entry)
+
+    shove = GameSession.new('s', 'p', strategy_fn=_strat_fn)
+    shove.apply_action(make_custom_action(False, 90))
+    shove.apply_action('allin')
+    check('a real all-in has no verb', 'verb' not in shove.data['action_log'][-1],
+          shove.data['action_log'][-1])
+
+
+def test_malformed_custom_rejected():
+    """A raw custom action string with a NaN/inf/non-numeric amount (sent directly
+    as `action`, bypassing the API's amountBb check) must be refused with GameError
+    and leave the session untouched. Pre-fix NaN passed every bound check and was
+    applied, persisting a NaN stack; a non-number raised ValueError (a 500)."""
+    from src.game.game_session import GameError
+    for bad in ('bet_custom_nan', 'bet_custom_inf', 'bet_custom_-inf', 'bet_custom_x'):
+        sess = GameSession.new('s', 'p', strategy_fn=_strat_fn)
+        before = (list(sess.data['history']), sess.data['p0_stack'], sess.data['p1_stack'])
+        try:
+            sess.apply_action(bad)
+            raised = False
+        except GameError:
+            raised = True
+        after = (list(sess.data['history']), sess.data['p0_stack'], sess.data['p1_stack'])
+        check(f'{bad} rejected with GameError', raised)
+        check(f'{bad} leaves the session unchanged', before == after, f'{before} -> {after}')
+
+
 if __name__ == '__main__':
     test_engine_custom_chip_math()
     test_custom_bounds()
@@ -164,5 +211,6 @@ if __name__ == '__main__':
     test_session_custom_and_translation()
     test_all_in_normalisation()
     test_substack_custom_not_snapped_to_allin()
+    test_malformed_custom_rejected()
     print(f"\nResults: {_passed} passed, {_failed} failed out of {_passed + _failed}")
     sys.exit(1 if _failed else 0)

@@ -1,6 +1,7 @@
 # Deployment Runbook
 
-**Operational reference** for the AllIn v1.0.0 deployment. Captures the
+**Operational reference** for the AllIn deployment (launched as v1.0.0; bot v3 from the
+December 2026 deploy). Captures the
 one-shot launch sequence (preserved for reproducibility + auditing), the
 Cognito + AWS console setup, the env-var contract, post-launch ops
 runbooks, and the post-launch hardening checklist.
@@ -11,16 +12,18 @@ For **day-to-day operations** (rotating IAM keys, upgrading the blueprint,
 diagnosing CI failures, dev workflow) — that's in
 `docs/private/MAINTENANCE.md` (gitignored, author-only).
 
-> **CI/CD is automated.** Everyday deploys are `git push` triggered by
-> `.github/workflows/backend-deploy.yml` + `frontend-deploy.yml`. The
-> manual 11-step runbook below is the **original one-shot launch
-> sequence**, kept as a reproducibility reference and a fallback if CI
-> ever breaks.
+> **Current release path (v3, 2026-12-22).** Backend pushes and pull requests validate
+> only. Production changes require a manual main-branch dispatch with `deploy=true`, the
+> `production` environment's approval rules, and exact commit/manifest resource-test pins.
+> The validated image is promoted rather than rebuilt after approval. Frontend pushes also
+> build/lint only; its separate manual main-branch publish promotes the tested bundle after
+> production approval. The original v1 launch sequence below is historical. The v3 cutover
+> checklist is under "December 2026 v3 release preparation and remaining gates" below.
 
 ## Environment variables (deploy-relevant)
 
 - `ALLIN_BLUEPRINT_DB` — explicit path to the blueprint DB (overrides auto-resolution). The
-  resolver serves the top-level 25M (`blueprint_final.db`) by default; set this only to override.
+  v3 release image pins `blueprint_final_v3.db`; outside Docker the resolver picks the highest-iteration servable top-level blueprint.
 - `ALLIN_BLUEPRINT_SOURCE` — where the blueprint comes from: `local` (default, a file —
   what the image bakes in) or `s3` (download once + cache; stub, not wired in v1).
 - `ALLIN_BLUEPRINT_S3_URI` — `s3://bucket/key` of the blueprint (only when source = `s3`).
@@ -52,7 +55,7 @@ diagnosing CI failures, dev workflow) — that's in
   one-off debugging.
 - `ALLIN_LOG_LEVEL` — log level (default `INFO`).
 - `ALLIN_GIT_SHA` — build commit, surfaced in `/api/healthz` (set by CI; absent in dev is fine).
-- `ALLIN_BOT_VERSION` — coarse bot-version tag (`v1`/`v2`) for the recap `botVersion` AND the live
+- `ALLIN_BOT_VERSION` — coarse bot-version tag (`v1`/`v2`/`v3`) for the recap `botVersion` AND the live
   global per-version counters that drive the +EV card's v1/v2 numbers. Set it per deploy. UNSET
   degrades to the blueprint-NAME label (v1/v2) — never the build SHA (a SHA would mint unbounded
   per-version attrs on the global row). Must stay coarse in prod; never a SHA.
@@ -70,17 +73,24 @@ diagnosing CI failures, dev workflow) — that's in
   The dominant per-action cost on a fractional vCPU before this existed (~1–1.5s →
   near-zero after the first action). See `range_tracker.py`.
 - `ALLIN_SOLVE_PERMITS` / `ALLIN_EXPLORER_PERMITS` — per-process concurrency caps for
-  the live river solver / the explorer's on-demand solve (defaults: `cpu_count - 1`
-  and half that, floored at 1). The solver is anytime CFR, so on a small instance
-  raising the live cap to 2 lets two concurrent solves both finish (slower) instead
-  of one queueing 30s into a 503 — usually the better trade for live play.
-- **Phase 6 exploitation + turn-solve (flag-gated, default OFF; the image bakes them off):**
+  the live river solver / the explorer's on-demand solve (code defaults: `cpu_count() - 1`
+  and half that, each floored at 1). **Set both to `1` in prod** (the image does):
+  Lightsail reports the HOST cores, not the ~0.25 vCPU allocation, so the auto-default
+  over-subscribes against 24s solves. A request waits up to 30 s for a permit (the
+  hard-coded `_SOLVE_WAIT_SECONDS` in `strategy_api.py`, not an env var), then 503s.
+  The solver is anytime CFR, so on a bigger instance raising the live cap to 2 lets two
+  concurrent solves both finish (slower) instead of one queueing into a 503.
+- `ALLIN_DBR_BASE_DB` — (experimental; DBR is not served) path to the frozen D snapshot a
+  DBR bot DB was forked from; required for any read of a DBR bot DB. See "DBR checkpoint
+  policy completion" below. Ignored for ordinary blueprints.
+- **Phase 6 exploitation + turn-solve (flag-gated; the image bakes exploit off, the v3 deploy turns it on):**
   - `ALLIN_EXPLOIT` — `1` swaps the range tracker's opponent model to the fitted human model
     (`HumanModel`; `ALLIN_OPPONENT_MODEL_DIR`, `ALLIN_EXPLOIT_DELTA`=0.05 pre-river tilt budget,
     `ALLIN_EXPLOIT_ALPHA`=10 / `ALLIN_EXPLOIT_ALPHA_POP`=160 shrinkage). **Requires the served
     blueprint + the opponent models to share an abstraction** — on mismatch the guard raises, is
-    caught, and exploit self-disables (stays on the blueprint). Prod serves 20/16 today; the models
-    were fit on 30/24, so this is a no-op until the 30/24 blueprint is served (assets-v2).
+    caught, and exploit self-disables (stays on the blueprint). The v3 deploy sets
+    `ALLIN_EXPLOIT=1` with the release's stamped aggregate population model
+    (`analysis/opponent_models/v3/`), fit on D1.6B's own keys; healthz `exploit` shows it loaded.
   - `ALLIN_EXPLOIT_RECENT_N` — `>0` enables LIVE LAST-N: refit the personal layer from the player's
     most-recent N hands (read from the live recap store — in-memory dev / DynamoDB prod) at session
     start, reflecting CURRENT play. `ALLIN_EXPLOIT_RECENT_REFRESH`=K re-fits every K completed hands
@@ -93,16 +103,39 @@ diagnosing CI failures, dev workflow) — that's in
     mbb/hand H2H); `strategy_api` no longer reads this flag and serving is river-only. Listed only so an
     operator who finds it in an old config knows it does nothing. (SPR-aware turn play → SPR buckets in
     the blueprint, ROADMAP item 8 — not a solve.)
-  - `ALLIN_SOLVE_PERMITS` / `ALLIN_EXPLORER_PERMITS` — concurrent river-solve cap. **Set both to `1` in
-    prod** (the image does): the code default is `cpu_count()-1`, but Lightsail reports the HOST cores,
-    not the ~0.25 vCPU allocation, so the auto-default over-subscribes against 24s solves.
-  - `ALLIN_LOCK_LEASE_SECONDS` (90) — DynamoDB session-lock lease. MUST exceed `ALLIN_SOLVE_WAIT_SECONDS`
-    (30) + the river `time_budget` (24) + slack, or a long solve can outlive the lease → lost-update race.
+  - `ALLIN_LOCK_LEASE_SECONDS` (90) — DynamoDB session-lock lease. MUST exceed the permit wait
+    (`_SOLVE_WAIT_SECONDS`, a hard-coded 30 s in `strategy_api.py`, not an env var) + the river
+    `time_budget` (24) + slack, or a long solve can outlive the lease → lost-update race.
   - `ALLIN_TRUST_XFF` — `1` trusts the leftmost `X-Forwarded-For` for per-IP rate limits. Leave UNSET
     (keys on `remote_addr`) until the origin is locked to Cloudflare; XFF is client-spoofable on the raw
     Lightsail URL otherwise. `ALLIN_AB_ARM` (`on`/`off`/`random`) — live exploitation A/B arm per session.
     `ALLIN_GUARD_CONFIDENCE` (0.2) — exploit/all-in confidence gate.
-  - `ALLIN_GADGET_ANCHOR` — river safe-gadget anchor: `auto` (default, ≤blueprint) | `belief`
+  - `ALLIN_SUBMINIMUM_ANCHOR` — experimental, default OFF. `1` blends a custom
+    postflop opening bet below the smallest legal trained size toward a call-only
+    zero-size response. No new trained keys; preflop and raises are unchanged.
+    The live decision, hero range and LBR victim share the response. Health
+    reports `subminimumAnchor`. Keep OFF until the V3.8 statistical gates pass.
+  - `ALLIN_RIVER_MENU` — solver-only profile: `A` (default; existing sizes,
+    five live aggressions), `F` (bets 0.33/0.5/0.75/1/1.5/2, raises 0.5/1,
+    three aggressions), or `F_EXTENDED` (F plus 0.25/3 opening bets). All include
+    all-in. No blueprint sizing/keys change or retraining. Health exposes the
+    actual profile, bet/raise lists and aggression cap as `riverMenu`. Candidate
+    menus remain experimental until solver-on H2H and latency gates pass.
+  - `ALLIN_RIVER_BACKEND` — `python` (default) or `rust`. Rust uses the compiled
+    `allin_core` wheel built into the image, including exact human bet trees and
+    the safe gadget. Invalid values or missing serving bindings fail at bot startup;
+    health reports `riverBackend`. Keep Python until the V3.7 performance/safety
+    gates pass.
+  - `ALLIN_RIVER_ALGORITHM` — `cfrplus` (default) or experimental `dcfr` (Rust
+    only). DCFR uses alternating updates, parameters (1.5, 0, 2), and two tree
+    traversals per iteration. Health reports `riverAlgorithm`. Do not compare
+    iteration counts as if they represent equal work or reduce the safety-gadget
+    iteration budget without validating the resulting strategy.
+  - `ALLIN_JAM_READ` — path to a fitted V3.11 jam read (`scripts/fit_jam_read.py`, branch
+    rust-core). When set, the facing-jam guard judges flop/turn jams against the pooled read of
+    how strong human jams are, in both A/B arms. Unset (default) = off. A read fit for another
+    blueprint (stamp mismatch) is logged and left off. Surfaced in healthz `jamRead`.
+  - `ALLIN_GADGET_ANCHOR` — river safe-gadget anchor: `auto` (default, checks the projected-tree blueprint BR reference) | `belief`
     (max-exploit, **NO safety floor — never set in prod**) | `blueprint` | `confidence`. Invalid →
     warns + `auto`. Surfaced in healthz `riverGadget`.
   - `ALLIN_MMAP_POSTFLOP` — `1` extracts the baked `.npz` table members to `.npy` + memory-maps them
@@ -216,7 +249,7 @@ You've done Step 0 (AWS account + IAM + Cloudflare domain). The rest, in order:
 
 **1. Provision the four DynamoDB tables.** From your laptop with `aws configure` already done:
 
-```powershell
+```bash
 python scripts/provision_dynamodb.py --region ap-southeast-1
 ```
 
@@ -226,7 +259,7 @@ The script (in `scripts/provision_dynamodb.py`) imports each store class and cal
 
 **2. Create the ECR repo.**
 
-```powershell
+```bash
 aws ecr create-repository --repository-name allin --region ap-southeast-1
 ```
 
@@ -246,7 +279,7 @@ checklist below tracks tightening this.)
 
 **6. Build, tag, push the Docker image.**
 
-```powershell
+```bash
 docker build --pull -t allin .
 # Smoke-test locally:
 docker run -p 5000:5000 -e ALLIN_SESSION_STORE=memory -e ALLIN_STORE_BACKEND=memory allin
@@ -264,12 +297,12 @@ Image = `<YOUR-ECR-URL>:v1.0.0`. Open port `5000` publicly. Health-check path `/
 You also need to grant the Lightsail service permission to pull from your private ECR — the
 one-time setup:
 
-```powershell
-aws lightsail update-container-service --service-name allin --region ap-southeast-1 `
+```bash
+aws lightsail update-container-service --service-name allin --region ap-southeast-1 \
   --private-registry-access "ecrImagePullerRole={isActive=true}"
 
 # Get the role ARN, then add a repository policy to ECR that allows that role:
-aws lightsail get-container-services --service-name allin --region ap-southeast-1 `
+aws lightsail get-container-services --service-name allin --region ap-southeast-1 \
   --query "containerServices[0].privateRegistryAccess.ecrImagePullerRole.principalArn"
 # Use the ARN in an ECR repository policy with ecr:BatchGetImage + ecr:GetDownloadUrlForLayer.
 ```
@@ -327,16 +360,19 @@ is `/api/game/new` at 30/min to defeat +EV-counter farming via rotating UUIDs.
 
 ### CI/CD replacement (everyday deploys)
 
-After step 11, everyday deploys are `git push origin main` triggered:
+Since the v3 release work, a push or pull request only **validates**; deploying is a manual
+"Run workflow" on `main` with `deploy` ticked, approved in the `production` environment:
 
-- `.github/workflows/backend-deploy.yml` — runs pytest inside the Dockerfile's `test`
-  stage, builds the `prod` stage, pushes to ECR with the short commit SHA as tag,
-  fetches the existing Lightsail deployment config, swaps the image tag + updates
-  `ALLIN_GIT_SHA` (preserving every other env var), creates a new deployment, polls
-  `currentDeployment.version` until the new one is promoted, then verifies
-  `/api/healthz` reports the new SHA.
-- `.github/workflows/frontend-deploy.yml` — `npm install && npm run build` with the
-  committed `frontend/.env.production` values, then `wrangler pages deploy`.
+- `.github/workflows/backend-deploy.yml` — validate: fetches the pinned `assets-v3` bundle
+  (`ALLIN_V3_MANIFEST_SHA256`), runs the Dockerfile's test stages (pytest, native Rust
+  tests, parity), builds the `prod` image and runs `scripts/check_v3_health.py` against it.
+  Deploy (main only): refuses unless main's HEAD is the dispatched commit and the
+  `ALLIN_V3_RESOURCE_GATE_COMMIT` / `ALLIN_V3_RESOURCE_GATE_MANIFEST_SHA256` variables match
+  it, pushes the exact validated image to ECR, merges the v3 serving env over the current
+  Lightsail deployment (other env vars and secrets are kept), creates the deployment and
+  polls the live `/api/healthz` with the same health checker.
+- `.github/workflows/frontend-deploy.yml` — validate: `npm ci`, lint, build. Deploy (main
+  only, newest commit only): publishes that built bundle with `wrangler pages deploy`.
 
 AWS auth in both flows is OIDC via the IAM role `github-actions-allin-deploy` — no
 long-lived AWS access keys in GitHub Secrets. CF auth uses the `CLOUDFLARE_API_TOKEN`
@@ -350,15 +386,17 @@ secret (Pages:Edit scope). See `docs/private/CICD_SETUP.md` for the one-time IAM
   the old pair). Save. Once Lightsail confirms the deploy is healthy, deactivate the old key
   back in IAM. Delete it after a few days.
 
-- **Upgrade the blueprint.** Rename the new DB to `blueprint_final.db` locally,
-  `gh release upload assets-v1 backend/bot/analysis/blueprints/blueprint_final.db --clobber`,
-  then push a trivial backend change (or `gh workflow run backend-deploy.yml`) to trigger CI.
-  The Dockerfile pulls from the `assets-v1` release on every build, so the new blueprint
-  flows into the next image automatically. **No DB migration is needed** — the blueprint is
-  immutable runtime data baked into the image.
+- **Upgrade the blueprint.** (The v1 flow — `gh release upload assets-v1 ... --clobber` — is
+  retired; never overwrite a published release.) Build a new allowlisted bundle with
+  `prepare_v3_release.py prepare` / `verify` (see "December 2026 v3 release preparation" below), publish it as a
+  NEW release tag, update the Dockerfile/fetch script and health checker for its identity,
+  set `ALLIN_V3_MANIFEST_SHA256` to the new manifest, load-test the merged commit, update the
+  two resource-gate variables, then run the manual deploy. **No DB migration is needed** —
+  the blueprint is immutable runtime data baked into the image.
 
-- **Re-bake postflop tables (centroid change).** Same flow as blueprint upgrade: bake locally,
-  `gh release upload assets-v1 postflop_table_*.npz --clobber`, trigger backend CI.
+- **Re-bake postflop tables (centroid change).** The baked tables are part of the release
+  bundle, so this is the same flow as a blueprint upgrade (and a retrain: a centroid change is
+  an abstraction change).
 
 - **Wipe the leaderboard.** Console → DynamoDB → table → "Delete items" by scanning, OR drop the
   whole table and re-create via `create_table_if_missing()` (PITR-restorable for the next 35d).
@@ -372,7 +410,15 @@ secret (Pages:Edit scope). See `docs/private/CICD_SETUP.md` for the one-time IAM
 
 - **Roll back a bad deploy.** Lightsail console → your container service → Deployments →
   "Deploy a previous version" → pick the last green tag. DynamoDB state survives (the schema
-  is forward-compatible for the changes in v1).
+  is forward-compatible for the changes in v1). Rolling v3 back to v2 restores v2's image and
+  env together; games in progress expire and restart (sessions are policy-namespaced), while
+  completed hands and player totals are untouched. Roll the frontend back too (below) so the
+  v3 announcement isn't shown on a v2 backend.
+
+- **Roll back the frontend.** The frontend workflow only publishes the current `main` HEAD, so
+  it cannot redeploy an older commit. Use Cloudflare dashboard → Workers & Pages → `allin` →
+  Deployments → the previous production deployment → "Rollback to this deployment"; or revert
+  the change on `main` and publish through the normal workflow.
 
 ## Post-launch hardening checklist
 
@@ -418,3 +464,146 @@ the first 1–2 weeks after v1.0:
   5 min; email alerts on 503/timeout. Public status page at
   `stats.uptimerobot.com/tzx21x76mt`. Cloudflare Registrar auto-renew is
   ON.
+
+
+### DBR checkpoint policy completion (experimental, not deployed)
+
+A DBR bot checkpoint has fresh averages: some stored keys have accumulated no
+average strategy yet. For **read-only policy access**, `BlueprintDB` uses the
+exact frozen fork base at those keys instead of a uniform mix. Set
+`ALLIN_DBR_BASE_DB` to that base snapshot in both serving and evaluation processes;
+Python callers can alternatively pass `fallback_base_db=...`. The ordinary
+blueprint path remains `ALLIN_BLUEPRINT_DB` (or the evaluator's candidate argument).
+
+The reader verifies the base's SHA256 against the candidate's DBR metadata,
+key format, action menu, abstraction id and fork iteration count, and rejects a
+nonempty base WAL. The source must remain an immutable snapshot throughout use. A future DBR serving
+bundle must ship both the candidate bot DB and its frozen D source. The paired
+opponent DB is for training/resume and is not a serving asset.
+A missing/mismatched base fails policy reads; the API validates at startup and
+reports degraded health. Opponent-role DBR checkpoints cannot supply bot policies.
+Ordinary blueprints retain their existing behavior, even with the variable set.
+
+Only an existing candidate row with an empty/zero average falls back. A candidate
+row with a positive average keeps its own policy. Since 2026-11-25 the fallback
+reads exactly what the frozen D base serves at that key: D's average, or D's
+historical uniform-over-legal when D's own average is empty. So DBR and D agree
+at every key D covers, and candidate-vs-D comparisons do not credit guard-vs-uniform
+differences to DBR. Only a key missing from the candidate, or present in the
+candidate but missing from D, returns untrained (None), so the normal serving/
+evaluation guards apply. Strategy records
+identify `strategySource` as `dbr_average` or `frozen_base`; health `dbrPolicy` and
+H2H output record the completion rule and base SHA256. SQL coverage counts remain
+raw: a fallback is not a newly trained average.
+
+This changes neither checkpoint bytes nor regret/average counters. Training and
+resume read the raw tables; do not fill and re-save them as a new training source.
+This fallback does not by itself pin the river safety anchor or human-model prior
+to D: those are separate evaluation/serving choices and still require verification
+before any DBR promotion. No production configuration has been changed.
+
+**Serving caveat (2026-11-25).** If a DBR bot were served, every layer that reads
+the served blueprint (the river safe-gadget CFV anchor, the range tracker's opponent
+model, the `HumanModel` prior) would read the DBR policy, not D. The gadget's "no
+worse than the blueprint" then means "no worse than DBR". Whether to anchor these
+layers to D is an open decision (gate E of the plan's "Revised order after the
+2026-11-25 review"); no serving change is made now.
+
+
+## December 2026 v3 release preparation and remaining gates
+
+Selected candidate: D1.6B, `spr5a` / `capped_pj`, v3 30/24/20 card abstraction,
+Python/CFR+, river menu A, corrected `auto`, exploit read + jam read + tilt.
+DBR is not a release candidate. The bundle contains aggregate population/jam
+models only; private player profiles and raw hand exports must never be uploaded.
+
+Prepare a new local bundle (run from repository root; absolute inputs recommended):
+
+```bash
+.venv/bin/python backend/bot/scripts/prepare_v3_release.py prepare \
+  --base /absolute/path/to/snap_1600000000.db \
+  --abstraction-dir backend/bot/analysis/abstractions/v3 \
+  --population /absolute/path/to/model_population.json \
+  --jam-read /absolute/path/to/jam_read.json \
+  --out /absolute/path/to/new-release-folder
+.venv/bin/python backend/bot/scripts/prepare_v3_release.py verify \
+  --bundle /absolute/path/to/new-release-folder
+```
+
+The preparer pins the frozen D source SHA, verifies key/menu/card/model stamps,
+backs up the DB read-only and normalizes the copy to SQLite DELETE mode. It leaves
+the source unchanged. It emits nine allowlisted assets plus `release_manifest.json`;
+verification rejects file/hash drift and extra files. `install --bundle ...
+--bot-root backend/bot --manifest-sha256 ...` places artifacts in their serving
+locations and refuses to overwrite different existing files/symlinks. Run install
+in a clean staging checkout, not over development table symlinks.
+
+A real local candidate is prepared at
+`backend/bot/analysis/blueprints_rs/release_candidate_20261217/` (git-ignored),
+530.87 MiB. Manifest SHA256:
+`54a5ba1bfa09aa687af73ddfedcd7aa259ca298cb1853ffc63a67a29303f0f87`.
+Its standalone DB SHA256 is
+`e4749b6c3e8328a50684e7c24c4c97b07eba092fa8a22f9bb696d344503c75fb`.
+Local API health using this exact bundle passes the intended-stack checker.
+This is not an exact Linux image or production-shaped resource test.
+
+**v3 cutover checklist (status 2026-12-22).**
+
+1. ✅ Published to release `assets-v3` on 2026-12-18; a fresh download passes `verify`.
+   Set repository variable `ALLIN_V3_MANIFEST_SHA256` to the manifest hash above **before**
+   the merge PR: CI deliberately fails before accepting unpinned/unavailable release assets.
+2. Validate the actual corrected release image with two workers/four threads,
+   multiple active and returning players, warmed caches, overlapping live and
+   Explorer solves, DynamoDB Local and frontend play-through. Record memory/latency,
+   clamp reasons and the full serving configuration. Old single-player mounted
+   Step G tests cannot certify this policy or the new release image. (Done on rust-core
+   for the corrected policy: fits the Micro, non-river bot p95 ~1.4 s at a quarter CPU.
+   Re-run on the merged main commit's image, recording the image digest, manifest and
+   effective settings, before step 3.)
+3. Record the exact tested full commit SHA in `ALLIN_V3_RESOURCE_GATE_COMMIT` and
+   manifest in `ALLIN_V3_RESOURCE_GATE_MANIFEST_SHA256`. Those must match the
+   dispatched source and reviewed assets before the deploy job assumes AWS access.
+4. Configure required reviewers for the GitHub `production` environment; request
+   the separate deployment sign-off. Use the manual main-branch workflow only then.
+
+CI now requires v3 Explorer integration via `ALLIN_TEST_V3_DB` and
+`ALLIN_REQUIRE_V3_TESTS=1`, runs native Rust tests and fresh serving parity fixtures
+with zero skips, and boots/checks the selected DB as the non-root production user.
+The final health contract checks D/1.6B/spr5a/capped_pj/v3, model/jam loading, debug
+redaction, solver settings, policy namespace and configured cache budget, not just SHA.
+The manual population-refit workflow fails closed until a verified v3 refit,
+publication and reload consumer is implemented; it cannot silently publish v2 data.
+Actual AWS IAM, Cloudflare origin restrictions/WAF, runtime secrets and rollback
+permissions still need account-side verification; no account configuration was read
+or modified in this task.
+
+### Policy sessions, private reads, cache and safety operations
+
+- Session data and lock keys carry a content/configuration/revision policy namespace.
+  An outer envelope hides game fields from legacy inactivity sweepers. Older raw v2
+  sessions cannot resume under D; new D sessions cannot be loaded or swept by the old
+  server on rollback. The client sees an ordinary expired-session 404 and starts a new
+  game. In-progress virtual hands expire without scoring/forfeit; historical player
+  totals and completed recaps are untouched. Rows leave through their normal TTL.
+- `botRead` is omitted during `in_hand`, even with the debug overlay enabled. Its
+  private-card blocker information is shown only after the hand ends. Production
+  must still keep `ALLIN_DEBUG_OVERLAY=0` for the separate private debug trace.
+- `ALLIN_LOOKUP_CACHE_BYTES` defaults to 16,777,216 per process and covers all cached
+  blueprint priors and all static/recent-player estimates together. Zero disables
+  retention; negative values are invalid. It does not cap model inputs, other caches,
+  allocator arenas, solver memory or RSS. Health `lookupCache` reports only the configured
+  budget; live occupancy and entries are not public hand-dependent signals. Refit closures have separate owner tokens.
+- `ALLIN_BUCKET_CACHE_ENTRIES` / `ALLIN_RIVER_BUCKET_ENTRIES` (code default 500,000, sized
+  for training) cap the per-worker hand-bucket caches. The image sets 20,000 and the deploy
+  pins 20,000 (with `ALLIN_RIVER_CACHE_BOARDS`), overriding any older service value. Health
+  `bucketCaches` reports the three limits in force; deploy verification rejects any above
+  20,000 (BUG-045).
+- Corrected `auto` checks confident reads and finite gadget iterates. A failed or
+  expired gadget returns the projected blueprint with an explicit clamp reason.
+  The reference check is local to the projected tree and chosen reaches. Projection
+  and BR work remain outside interruptible solve timing, so 24 seconds is a solve
+  budget, not a hard request limit. Other anchors, especially `confidence`/`belief`,
+  must not be represented as an unconditional D safety floor.
+- Gunicorn is pinned to 27.0.0. Offline regressions reject malformed transfer-encoding
+  whitespace previously accepted by 23.0.0; the threaded-worker startup/shutdown smoke
+  passes. No live proxy-chain exploit was established by the review.

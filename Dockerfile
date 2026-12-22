@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
-# Production image: gunicorn serving the Flask API against the pinned 25M
-# blueprint snapshot, with the postflop lookup tables baked in. ~200-250 MB.
+# Production image: the reviewed D1.6B v3 blueprint, baked v3 tables and
+# aggregate human models. Install a verified assets-v3 bundle before building.
 #
 # Build (from repo root):   docker build -t allin .
 # Run (local smoke test):   docker run -p 5000:5000 \
@@ -20,6 +20,23 @@
 # 3.12-slim matches the project's Python (README). If a wheel (e.g. phevaluator)
 # lacks a 3.12 build, either pin 3.11-slim or add build-essential before pip.
 
+# === RUST WHEEL — compiler stays out of the runtime image ===
+FROM python:3.12-slim AS rust-wheel
+RUN apt-get update && apt-get install -y --no-install-recommends curl build-essential ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+ENV CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup
+ENV PATH=/opt/cargo/bin:$PATH
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+WORKDIR /build/core-rs
+COPY backend/core-rs/rust-toolchain.toml backend/core-rs/Cargo.toml backend/core-rs/Cargo.lock backend/core-rs/pyproject.toml ./
+RUN rustup show && pip install --no-cache-dir 'maturin>=1.16,<2'
+COPY backend/core-rs/src ./src
+RUN maturin build --release --locked --interpreter python --out /wheels
+
+# Native tests use the exact locked source/toolchain that builds the serving wheel.
+FROM rust-wheel AS native-tests
+RUN cargo test --release --locked
+
 # === BASE STAGE — prod deps + code, no entrypoint ===
 FROM python:3.12-slim AS base
 
@@ -35,8 +52,10 @@ ENV PYTHONDONTWRITEBYTECODE=1
 # requirements.txt, so no extra installs here.
 COPY backend/requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt
+COPY --from=rust-wheel /wheels /tmp/rust-wheels
+RUN pip install --no-cache-dir /tmp/rust-wheels/*.whl && rm -rf /tmp/rust-wheels
 
-# App code + committed centroids + the 25M `blueprint_final.db` + the
+# App code + committed centroids + the reviewed `blueprint_final_v3.db` + the
 # precomputed baked postflop tables. The .dockerignore keeps everything except
 # the snapshots/ tree and other regenerable artifacts (training curves etc.).
 # No bake step: the tables are already on disk and shipped as-is.
@@ -56,21 +75,23 @@ COPY backend/ /app/backend/
 # and .npz data files don't accidentally become executable.
 RUN chmod -R a+rX /app/backend/
 
-# Switch the embedded blueprint from WAL to DELETE journal mode. The training
-# process uses WAL so it can read-while-write during checkpoints; in prod
-# nothing ever writes, and WAL mode makes SQLite require write access to the
-# DB's directory (to create/manage the -wal/-shm sidecars) even when we open
-# with `mode=ro`. That fails under `USER allin` and bricks the deploy. Doing
-# the conversion at BUILD time (as root, before USER allin) leaves the local
-# blueprint file on the developer's disk untouched -- only the image copy is
-# converted. `wal_checkpoint(TRUNCATE)` first to flush any pending WAL data,
-# then PRAGMA journal_mode=DELETE to remove the WAL flag from the header.
-RUN python -c "import sqlite3; \
-    p = '/app/backend/bot/analysis/blueprints/blueprint_final.db'; \
-    c = sqlite3.connect(p); \
-    c.execute('PRAGMA wal_checkpoint(TRUNCATE)'); \
-    print('journal_mode:', c.execute('PRAGMA journal_mode=DELETE').fetchone()); \
-    c.commit(); c.close()"
+# Normalize the ACTUAL selected release DB, never create a legacy placeholder.
+# Release preparation already emits DELETE mode. This check also protects custom
+# builds, because a WAL header without sidecars cannot be opened by USER allin.
+ARG ALLIN_IMAGE_BLUEPRINT=analysis/blueprints/blueprint_final_v3.db
+ENV ALLIN_BLUEPRINT_DB=/app/backend/bot/${ALLIN_IMAGE_BLUEPRINT}
+RUN python - <<'PYDB'
+import os, sqlite3
+from pathlib import Path
+p = Path(os.environ['ALLIN_BLUEPRINT_DB'])
+if not p.is_file():
+    raise SystemExit('Selected release blueprint is missing; prepare/install assets-v3 first')
+c = sqlite3.connect(p)
+c.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+assert c.execute('PRAGMA journal_mode=DELETE').fetchone()[0] == 'delete'
+assert c.execute('PRAGMA quick_check').fetchone()[0] == 'ok'
+c.close()
+PYDB
 
 
 # === TEST STAGE — base + dev deps; used by CI only ===
@@ -92,9 +113,8 @@ FROM base AS prod
 # env): ALLIN_SESSION_STORE=dynamodb, ALLIN_STORE_BACKEND=dynamodb,
 # ALLIN_CORS_ORIGINS=https://allin.jianrontan.com, AWS_REGION, ALLIN_GIT_SHA,
 # ALLIN_COGNITO_*, etc.
-# Blueprint resolution: NO ALLIN_BLUEPRINT_DB pin — the auto-resolver
-# (config.resolve_blueprint_path) globs only the top-level analysis/blueprints
-# and picks blueprint_final.db, which is the 25M snapshot.
+# ALLIN_BLUEPRINT_DB is explicitly pinned in the base stage. Auto-resolution
+# must not silently select a different file when legacy test artifacts coexist.
 #
 # Debug overlay OFF by default IN THE IMAGE (secure-by-default): the per-decision
 # bot trace (`botDebug`) exposes the bot's hand-bucket mid-hand (a spoiler), so the
@@ -109,9 +129,14 @@ FROM base AS prod
 # tens of seconds and stalling the OTHER worker's in-flight game requests --
 # observed as intermittent ~10s non-river actions with a single player. 50000
 # recycles roughly daily, which is still plenty for leak hygiene.
-# ALLIN_RIVER_CACHE_BOARDS: with workers now long-lived, bound the one cache
-# that grows (river-board equity LRU): 20k boards ~= 52MB/worker vs the 100k
+# ALLIN_RIVER_CACHE_BOARDS: with workers now long-lived, bound the caches
+# that grow (river-board equity LRU): 20k boards ~= 52MB/worker vs the 100k
 # default's ~260MB -- the right trade on a 1GB instance with 2 workers.
+# ALLIN_BUCKET_CACHE_ENTRIES / ALLIN_RIVER_BUCKET_ENTRIES: the per-hand bucket caches
+# default to 500k entries (~117MB + ~100MB per worker, sized for training). The
+# 2026-12-17 four-player soak grew each worker ~9 MB/min toward that ceiling, which
+# would pass 1 GB with two workers. 20k entries (~5 MB each) still covers ~18 boards;
+# the range tracker keeps its own per-board maps for the hands in play.
 # ALLIN_SOLVE_PERMITS/ALLIN_EXPLORER_PERMITS=1: cap concurrent river solves at 1 on this fractional
 #   vCPU. The code default is cpu_count()-1, but Lightsail reports the HOST's cores (not the ~0.25
 #   vCPU allocation), so the auto-default over-subscribes and multiple 24s solves thrash one core.
@@ -123,15 +148,18 @@ FROM base AS prod
 #   np.load(mmap_mode=) does NOT mmap .npz members -- only the extracted .npy work.
 # ALLIN_GADGET_ANCHOR=auto: the SAFE re-solving anchor (provably <= blueprint). NEVER set 'belief' in
 #   prod -- that gives up the safety floor; 'belief' is for LOCAL single-player exploit testing only.
-# ALLIN_EXPLOIT: OFF in the image (secure-by-default, like ALLIN_DEBUG_OVERLAY). Enabling it in prod is
-#   NOT just a flag flip: ALLIN_EXPLOIT=1 needs the SERVED blueprint and the shipped opponent_models/ to
-#   share the SAME abstraction. This image serves blueprint_final (20/16); the models were fit on the
-#   30/24 retrain snapshot, so exploit would hit HumanModel's abstraction guard and SELF-DISABLE. To run
-#   it in prod, EITHER ship+serve the 30/24 blueprint (un-ignore snapshots/, pin ALLIN_BLUEPRINT_DB) OR
-#   re-fit the opponent models on blueprint_final. The models DO ship (not .dockerignored).
+# ALLIN_EXPLOIT stays OFF for an unconfigured local run. Approved deployment sets
+# it to 1 only with this release's stamped v3 aggregate population/jam artifacts;
+# the complete health contract verifies that both were actually loaded.
 # (Real-time TURN solving is REMOVED/dead -- ALLIN_TURN_SOLVE is no longer read; serving is river-only.)
 ENV PYTHONUNBUFFERED=1 \
     ALLIN_LOG_LEVEL=INFO \
+    ALLIN_LOOKUP_CACHE_BYTES=16777216 \
+    ALLIN_BUCKET_CACHE_ENTRIES=20000 \
+    ALLIN_RIVER_BUCKET_ENTRIES=20000 \
+    ALLIN_BOT_VERSION=v3 \
+    ALLIN_OPPONENT_MODEL_DIR=/app/backend/bot/analysis/opponent_models/v3 \
+    ALLIN_JAM_READ=/app/backend/bot/analysis/opponent_models/v3/jam_read.json \
     ALLIN_SESSION_STORE=memory \
     ALLIN_DEBUG_OVERLAY=0 \
     ALLIN_MAX_REQUESTS=50000 \

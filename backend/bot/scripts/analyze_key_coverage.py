@@ -25,9 +25,13 @@ _POST_STREETS = ('flop', 'turn', 'river')
 def _parse(key):
     """Split a blueprint key into components. Returns (kind, dict)."""
     p = key.split('_')
-    if any(s in _POST_STREETS for s in p):                 # postflop: pf_C_S_pos_street_pattern
+    if any(s in _POST_STREETS for s in p):
+        # postflop: pf_C_S_pos_street[_r{spr}][_t{tags}]_pattern (cfr/keys.py). The pattern
+        # is always the LAST token; the spr5/spr5a SPR and history tokens sit between the
+        # street and it and are kept as context (part of the situation, like the street).
         return 'post', {'coarse': f"{p[0]}_{p[1]}", 'strength': p[2], 'pos': p[3],
-                        'street': p[4], 'pat': p[5] if len(p) > 5 else ''}
+                        'street': '_'.join([p[4]] + p[5:-1]),
+                        'pat': p[-1] if len(p) > 5 else ''}
     return 'pre', {'fine': f"{p[0]}_{p[1]}", 'pos': p[2],   # preflop: pf_F_pos_pattern
                    'pat': p[3] if len(p) > 3 else ''}
 
@@ -92,21 +96,23 @@ def main():
     args = ap.parse_args()
 
     files = [f for f in glob.glob(os.path.join(args.dir, 'model_*.json'))
-             if not f.endswith('model_population.json')]
+             if not f.endswith('model_population.json')
+             and not os.path.basename(f).startswith('model_built_')]   # built models: no counts
     players = []
     for f in files:
         with open(f, encoding='utf-8') as fh:
             m = json.load(fh)
         # total visits per ORIGINAL key
         per_key = {k: sum(c.values()) for k, c in m['counts'].items()}
-        players.append((m['handle'], m['hands'], per_key))
-    players.sort(key=lambda x: x[1], reverse=True)
+        players.append((m['hands'], per_key))
+    players.sort(key=lambda x: x[0], reverse=True)
 
     schemes = ['full', 'no-pattern', 'facing', 'no-coarse', 'strength+facing', 'strength-only']
     show = players[:4]                                     # the 4 highest-volume players
 
-    for handle, hands, per_key in show:
-        print(f"\n  {handle} ({hands} hands):")
+    # Labelled by volume rank (P1 = most hands), never by handle or id: output gets pasted.
+    for rank, (hands, per_key) in enumerate(show, 1):
+        print(f"\n  P{rank} ({hands} hands):")
         print(f"    {'scheme':<14}{'keys':>7}{'>=' + str(args.thresh):>7}"
               f"{'>=' + str(2 * args.thresh):>7}")
         for sch in schemes:
@@ -121,7 +127,7 @@ def main():
     print(f"    {'scheme':<14}{'keys':>7}{'>=' + str(args.thresh):>7}{'>=' + str(2 * args.thresh):>7}")
     for sch in schemes:
         agg = Counter()
-        for _, _, per_key in players:
+        for _, per_key in players:
             for k, n in per_key.items():
                 agg[collapse(k, sch)] += n
         d, r, rr = _cov(agg, args.thresh)

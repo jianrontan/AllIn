@@ -36,6 +36,53 @@ _BUSY_WINDOW_SECONDS = 300
 _DEFAULT_BLUEPRINT_DIR = Path(__file__).resolve().parents[1] / "analysis" / "blueprints"
 
 
+_UNREADABLE = object()
+
+
+def _read_metadata(db_path, key, default):
+    """training_metadata[key] of a blueprint DB (`default` when absent), or
+    _UNREADABLE if the DB can't be read."""
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            row = conn.execute(
+                "SELECT value FROM training_metadata WHERE key = ?", (key,)
+            ).fetchone()
+        finally:
+            conn.close()
+        return json.loads(row[0]) if row else default
+    except Exception:
+        return _UNREADABLE
+
+
+def _read_key_format(db_path):
+    """training_metadata.key_format of a blueprint DB ('v2' when absent), or None
+    if unreadable."""
+    kf = _read_metadata(db_path, 'key_format', 'v2')
+    return None if kf is _UNREADABLE else kf
+
+
+def _servable_by_default(db_path):
+    """Auto-resolution candidates: a known key format, an abstraction whose directory
+    exists (unstamped = the root), and a menu mode the serving path accepts (an
+    unstamped DB is 'control'). Anything else would be selected and then refused by
+    BlueprintStrategy, leaving the API degraded. (The loader still verifies the
+    abstraction_id and fails closed on a changed directory.)"""
+    from .abstractions.sizing import SERVING_MENU_MODES
+    from .abstractions.abstraction_set import abstraction_dir
+    from .cfr.keys import KEY_FORMATS
+    name = _read_metadata(db_path, 'abstraction', None)
+    if name is _UNREADABLE:
+        return False
+    try:
+        adir_ok = os.path.isdir(abstraction_dir(name or None))
+    except ValueError:
+        adir_ok = False
+    return (_read_key_format(db_path) in KEY_FORMATS
+            and adir_ok
+            and (_read_metadata(db_path, 'menu_mode', None) or 'control') in SERVING_MENU_MODES)
+
+
 def _read_total_iterations(db_path):
     """Return total_iterations stored in a blueprint DB, or -1 if unreadable."""
     try:
@@ -88,7 +135,12 @@ def resolve_blueprint_path(blueprint_dir=None):
         return path
 
     blueprint_dir = Path(blueprint_dir) if blueprint_dir else _DEFAULT_BLUEPRINT_DIR
-    candidates = list(blueprint_dir.glob("blueprint_*.db"))
+    # Auto-resolution considers only blueprints the serving path can use: a known
+    # key format, an existing abstraction directory and a serving menu mode
+    # (_servable_by_default; v3 blueprints qualify). The loader still verifies the
+    # abstraction id. Point ALLIN_BLUEPRINT_DB at a file to bypass the choice.
+    candidates = [p for p in blueprint_dir.glob("blueprint_*.db")
+                  if _servable_by_default(p)]
     if not candidates:
         raise FileNotFoundError(
             f"No blueprint_*.db file found in {blueprint_dir}. "

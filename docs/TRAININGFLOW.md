@@ -36,8 +36,8 @@ keys.make_info_set_key(street, position, preflop_bucket, strength, pattern)
 │     └── PostflopV2: distribution-aware (potential-aware) bucket —
 │         canonicalise (hole,board) → O(log n) lookup in the pre-baked
 │         centroid table (flop/turn); river = exact equity → spike → nearest
-│         river centroid. Prod v1 = 20 flop / 16 turn / 10 river; v2 = 30/24/10 (dev-served;
-│         see the Abstraction note below). Computed once per hand
+│         river centroid. v1 = 20 flop / 16 turn / 10 river; v2 = 30/24/10; the served
+│         v3 = 30/24/20 (see the Abstraction note below). Computed once per hand
 │         (memoized), lazily on first use of each street.
 ├── position = 'ip' (P0) | 'oop' (P1)
 ├── pattern  = current-street betting only (resets each street)  e.g. "k"
@@ -112,11 +112,11 @@ BlueprintDB.save_batch(...) every `checkpoint_every` iterations
   and calls phevaluator's internal evaluator directly (skips per-call string parsing);
   river equity is computed via the vectorized `board_winrates` shared across both
   players on a board. Together these made training ~1.87× faster.
-- **Abstraction (v2):** preflop is now **lossless — 169 fine
+- **Abstraction (v2, and v3's preflop):** preflop is now **lossless — 169 fine
   buckets** (`NUM_PREFLOP_BUCKETS`), one per canonical hand, collapsed to coarse-10 for postflop
   keys. The postflop bucket count K is **defined by the committed centroids** (`postflop_centroids_*.npz`);
-  prod v1 is 20 flop / 16 turn / 10 river, and v2 is **30 / 24 / 10** (dev-served; assets-v2 cutover pending)
-  (set by `train_on_cloud.sh:FLOP_BUCKETS/TURN_BUCKETS`). Changing K is an abstraction change → re-fit +
+  v1 is 20 flop / 16 turn / 10 river, v2 is **30 / 24 / 10**, and the served v3 (in
+  `analysis/abstractions/v3/`, exhaustive flop bake) is **30 / 24 / 20** (set by `train_on_cloud.sh:FLOP_BUCKETS/TURN_BUCKETS`). Changing K is an abstraction change → re-fit +
   re-bake + retrain; the stamp guard (`PostflopV2._verify_stamp`) hard-errors on a centroid↔table mismatch.
 
 ---
@@ -149,6 +149,18 @@ run_blueprint_trainer.py --workers N --merge-every 2000 --menu-mode capped [--ga
   convergence scoreboard), and bundles the **5 same-generation serving artifacts** (blueprint renamed to
   `blueprint_final.db` + 2 centroids + 2 baked tables) to `~/result/`. It self-detects root vs a sudo user
   (Hetzner / AWS EC2), forces unbuffered logs, and prints `RSS/sysRAM` per round (needs `psutil`).
+- **The Rust trainer (trained the served v3 blueprint).** `backend/bot/scripts/train_rust.py` drives the
+  Rust port in `backend/core-rs` (PyO3 module `allin_core`; build it with
+  `maturin develop --release` there). Same algorithm, keys, DB schema and metadata, so
+  either trainer can resume the other's blueprint; the single-thread path is
+  bit-identical to Python's (parity-tested) and the parallel path is the same
+  block-Linear-CFR merge on threads, ~50k it/s on 12 cores for spr5 keys and ~30k it/s for
+  v3's spr5a keys (~300× the Python core), so 1.6B iterations is about 15 hours.
+  It adds `--key-format spr5|spr5a`, `--abstraction v3`, `--menu-mode capped_pj` and
+  `--snapshot-every`, stamps the merge-round size, and writes to
+  `analysis/blueprints_rs/`, which auto-resolution ignores. `train_on_cloud.sh` is
+  still Python-only and builds only the root abstraction. See
+  [RUST_CORE_PLAN.md](RUST_CORE_PLAN.md) and [V3_BLUEPRINT_PLAN.md](V3_BLUEPRINT_PLAN.md).
 - **Operational runbook** (provision a 16 vCPU / 64 GB box → ssh → run → monitor → collect → tear down,
   with the gotchas: `nohup`/`tmux`, the speed-test DB, account limits, cost) is in the private
   `docs/private/EC2_TRAINING_RUNBOOK.md`.

@@ -20,7 +20,7 @@ partition "Card Abstraction (card_abstractions.py)" {
     :postflop_strength = None;
   else (postflop)
     :PostflopV2 = distribution of equity-vs-range over runouts, EMD-clustered to a centroid;
-    :postflop_strength = bucket id (20 flop, 16 turn, 10 river served; 30/24/10 retrain);
+    :postflop_strength = bucket id (served v3: 30 flop, 24 turn, 20 river; v2 30/24/10; v1 20/16/10);
     :preflop_bucket(hole) still computed, carried in as the FINE id;
   endif
 }
@@ -31,7 +31,7 @@ partition "Action to pattern char (keys.action_char)" {
     call     -> c     bet/raise medium -> m
     fold     -> f     bet/raise large  -> l
     overbet  -> o     xlarge open (5BB) -> x
-    all-in   -> a
+    overbet2 -> 2     all-in -> a
     (RAISES on an unmapped action; never defaults)
   end note
   :e.g. [bet_medium] gives bet_pattern = "m";
@@ -39,10 +39,12 @@ partition "Action to pattern char (keys.action_char)" {
 
 partition "Key Assembly (keys.make_info_set_key)" {
   if (street == 0 preflop?) then (yes)
-    :preflop key = fineBucket _ position _ betPattern  (e.g. pf_27_ip_);
+    :preflop key = fineBucket _ position _ betPattern  (e.g. pf_160_ip_);
   else (postflop)
-    :coarse = FINE_TO_COARSE[fine]  (3x10 exact collapse = imperfect recall);
-    :postflop key = coarse _ strength _ position _ street _ betPattern  (e.g. pf_9_5_ip_turn_m);
+    :coarse = FINE_TO_COARSE[fine]  (169 -> 10 collapse = imperfect recall);
+    :v2 postflop key = coarse _ strength _ position _ street _ betPattern  (e.g. pf_9_5_ip_turn_m);
+    :v3 (spr5a) adds _r{SPR bucket} on every postflop street and _t{earlier-street aggressors} on flop/turn
+     (e.g. pf_0_0_ip_turn_r0_tii_k);
   endif
 }
 

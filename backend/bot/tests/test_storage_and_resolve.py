@@ -25,6 +25,7 @@ def check(name, cond, extra=''):
     else:
         _failed += 1
         print(f"FAIL {name} {extra}")
+    assert cond, f"{name} {extra}"   # fail under pytest too, not just the __main__ count
 
 
 def _write_db(path, total_iterations, key='pf_9_ip_'):
@@ -44,13 +45,19 @@ def _write_db(path, total_iterations, key='pf_9_ip_'):
 
 
 def test_resolve_picks_highest_iterations():
-    with tempfile.TemporaryDirectory() as d:
-        _write_db(os.path.join(d, 'blueprint_20260101_000000.db'), 1_000_000)
-        _write_db(os.path.join(d, 'blueprint_20260102_000000.db'), 5_000_000)
-        chosen = resolve_blueprint_path(d)
-        check('resolve picks highest total_iterations',
-              os.path.basename(str(chosen)) == 'blueprint_20260102_000000.db',
-              f'(got {chosen})')
+    # Auto-resolution only runs without the env pin (CI sets ALLIN_BLUEPRINT_DB).
+    old = os.environ.pop('ALLIN_BLUEPRINT_DB', None)
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            _write_db(os.path.join(d, 'blueprint_20260101_000000.db'), 1_000_000)
+            _write_db(os.path.join(d, 'blueprint_20260102_000000.db'), 5_000_000)
+            chosen = resolve_blueprint_path(d)
+            check('resolve picks highest total_iterations',
+                  os.path.basename(str(chosen)) == 'blueprint_20260102_000000.db',
+                  f'(got {chosen})')
+    finally:
+        if old is not None:
+            os.environ['ALLIN_BLUEPRINT_DB'] = old
 
 
 def test_resolve_env_override(monkeypatch=None):

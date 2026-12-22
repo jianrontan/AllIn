@@ -31,9 +31,10 @@ import numpy as np
 
 from ..game.bot_strategy import BlueprintStrategy
 from ..abstractions.hand_evaluator import HandEvaluator
-from ..abstractions.card_abstractions import CardAbstraction
+from ..abstractions.card_abstractions import shared_card_abstraction
 from ..abstractions.sizing import POSTFLOP_BET_MULT
 from ..cfr.poker_game import make_custom_action
+from ..cfr.keys import spr_bucket, db_key_format
 from ..evaluation.showdown_kernel import build_board_arrays
 from .river_tree import build_river_tree, is_sized, sized_chips, DEFAULT_MENU
 from .river_cfr import RiverCFR  # noqa: F401  (re-exported convenience)
@@ -136,8 +137,39 @@ def blueprint_to_tree_dist(bp_dist, node, postflop_menu=None):
             total += p
     if total > 0:
         return {a: v / total for a, v in out.items()}
+    # No usable blueprint mass (an untrained node, e.g. deeper than the trained raise
+    # cap): project the served bot's passive play there -- check, or call facing a bet
+    # -- not uniform, which bet/raised/folded at random and inflated the blueprint's
+    # best-response value that the safe gadget's self-check compares against.
+    for passive in ('check', 'call'):
+        if passive in out:
+            return {a: (1.0 if a == passive else 0.0) for a in out}
     u = 1.0 / len(out)
     return {a: u for a in out}
+
+
+class UnsolvableSpot(ValueError):
+    """The solve can't represent the bot's actual hand (zero reach into the spot), so
+    its read-off would be uniform. decide() counts it and falls back explicitly."""
+
+
+class _ProjectedBlueprintPolicy(RiverCFR):
+    """Read-only tree policy with the reference reach/EV interfaces, no CFR state.
+
+    Used when a finite gadget iterate fails the same per-spot check as the
+    exploit candidate. Reusing RiverCFR's read methods keeps navigation, EV gates
+    and native/reference callers on the exact strategy that was checked.
+    """
+
+    def __init__(self, tree, ba, strategies):
+        self.tree, self.ba, self.H = tree, ba, ba['H']
+        self.nodes = tree.decision_nodes
+        self._strategies = strategies
+
+    def average_strategy(self, nid):
+        return self._strategies[nid]
+
+    _strategy = average_strategy             # read-only current_values uses the same policy
 
 
 class RiverSubgameSolver(BlueprintStrategy):
@@ -177,11 +209,14 @@ class RiverSubgameSolver(BlueprintStrategy):
     # least trustworthy exactly where it most wants to move, so distrust it.
     _NONCONVERGED_MARGIN_MULT = 4.0
 
-    # 'auto' gadget anchor: how much MORE exploitable (relative slack on the blueprint's
-    # river best-response) the unsafe exploit strategy may be on a spot before the
-    # self-check falls back to the safe blueprint-anchored gadget. A small positive slack
-    # tolerates finite-iteration solve noise so the check doesn't flap on a near-tie.
-    _AUTO_SAFE_MARGIN = 0.05
+    # Numerical relative tolerance for auto's comparison to the projected
+    # blueprint BR reference, not a risk budget allowing 5% worse play.
+    _AUTO_SAFE_MARGIN = 1e-9
+
+    # Share of the solve budget held back for the safe gadget when an exploit solve may
+    # fall back to it ('auto' always / 'confidence' on an untrusted read). Without it the exploit
+    # solve could use the whole budget and the fallback ran on the 2 s floor, under-converged.
+    _GADGET_RESERVE = 0.4
 
     # A belief is treated as UNINFORMED (don't trust the tracked range for a stack-off)
     # only when its effective-hand-count / live-hand-count is AT/ABOVE this -- i.e. the
@@ -195,9 +230,12 @@ class RiverSubgameSolver(BlueprintStrategy):
 
     def __init__(self, blueprint_db, *, max_iters=400, check_every=40,
                  time_budget=8.0, gap_threshold=None, temper_beta=DEFAULT_TEMPER_BETA,
-                 ev_margin=1.0, menu=DEFAULT_MENU, rng=None,
+                 ev_margin=1.0, menu=None, rng=None,
+                 raise_menu=None, river_menu=None, max_aggressions=None,
                  guard_confidence=0.2, guard_margin=1.0, value_jam=False,
                  safe_gadget=False, gadget_anchor='belief', purify_threshold=0.0):
+        from .solve_control import river_backend
+        self.river_backend = river_backend()
         super().__init__(blueprint_db, purify_threshold=purify_threshold)
         self.value_jam = value_jam
         # Phase 5a: solve the river under the re-solving GADGET (provably
@@ -212,13 +250,13 @@ class RiverSubgameSolver(BlueprintStrategy):
         #     trading away read-based exploitation. The provable anchor.
         #   'belief' -- the tracked river-entry belief: safe RELATIVE to that belief and
         #     still read-aware, but a narrow-wrong belief isn't fully clamped to blueprint.
-        #   'confidence' (A) -- exploit (unsafe-v1) on a trusted+informative read, else
-        #     clamp to the 'blueprint' anchor. Cheap (one BR-walk-free gate), but clamps
-        #     even where the exploit was safe.
-        #   'auto' (B) -- like 'confidence' but, on an untrusted read, runs a per-spot
-        #     safety self-check and STILL exploits when that is within the blueprint's
-        #     river best-response. Gets unsafe-v1 exploitation when the read is good AND
-        #     the safe clamp when it isn't, at the cost of the self-check's BR walks.
+        #   'confidence' (A) -- heuristic: exploit (unsafe-v1) on a trusted+informative
+        #     read, else clamp to the 'blueprint' anchor. Confidence is not proof of
+        #     an accurate read, so this mode has no strict blueprint BR floor.
+        #   'auto' (B) -- check EVERY exploit candidate against the projected
+        #     blueprint's river best-response, including confident reads. Check the
+        #     finite gadget fallback too; if it fails, return the projected blueprint.
+        #     This is a per-spot projected-tree comparison, not full-game certification.
         # All built so the anchor can be chosen from measured exploitability / win-rate.
         if gadget_anchor not in ('belief', 'blueprint', 'confidence', 'auto'):
             raise ValueError("gadget_anchor must be 'belief', 'blueprint', 'confidence' "
@@ -237,12 +275,28 @@ class RiverSubgameSolver(BlueprintStrategy):
         # Min chip-EV advantage (per dealt matchup) the solved strategy must show
         # over the blueprint baseline before we deviate from the blueprint.
         self.ev_margin = ev_margin
-        self.menu = tuple(menu)
+        from .river_tree import river_menu_profile
+        if menu is None:
+            self.river_menu = river_menu or os.environ.get('ALLIN_RIVER_MENU', 'A')
+            bets, raises = river_menu_profile(self.river_menu)
+            self.menu = bets
+            self.raise_menu = raises if raise_menu is None else tuple(raise_menu)
+        else:
+            if river_menu is not None:
+                raise ValueError('Specify menu or river_menu, not both')
+            self.river_menu = 'custom'
+            self.menu = tuple(menu)
+            self.raise_menu = self.menu if raise_menu is None else tuple(raise_menu)
+        self.max_aggressions = (max_aggressions if max_aggressions is not None else
+                                (3 if self.river_menu in ('F', 'F_EXTENDED') else LIVE_RIVER_MAX_AGGRESSIONS))
         # Facing-all-in guard (flop/turn): only override the blueprint when the
         # range belief is at least this confident, and only when the call/fold EV
         # edge clears this chip margin (avoid flipping on a knife-edge / MC noise).
         self.guard_confidence = guard_confidence
         self.guard_margin = guard_margin
+        # V3.11 pooled read on how strong human jams are (exploitation.jam_read.JamRead,
+        # immutable once loaded). None = off: the facing-jam guard behaves as before.
+        self.jam_read = None
         # The served BOT is a MODULE-LEVEL SINGLETON shared across concurrent gunicorn
         # threads (--threads 4). The two LRU equity caches below and the numpy RNG are
         # mutable shared state: an unsynchronised OrderedDict move_to_end/popitem can
@@ -255,7 +309,11 @@ class RiverSubgameSolver(BlueprintStrategy):
         # reproducible (the mix itself is correct either way).
         self._rng = rng if rng is not None else np.random.default_rng()
         self._evaluator = HandEvaluator()
-        self._cards = CardAbstraction()
+        # Bucket with the abstraction the blueprint was trained on (one dir for the
+        # hand buckets and the centroid means that rank them).
+        from ..abstractions.abstraction_set import resolve_abstraction_dir
+        self._abs_dir = resolve_abstraction_dir(blueprint_db, 'RiverSubgameSolver')
+        self._cards = shared_card_abstraction(self._abs_dir)   # same tables as the sessions
         self._fallback_count = 0       # solve failures that degraded to the blueprint
         # Uniform-range equity floor cache (the latency fix): equity vs a uniform
         # opponent range depends only on (hole, board), not game state, so it is safe
@@ -273,11 +331,14 @@ class RiverSubgameSolver(BlueprintStrategy):
         # Diagnostics: why does / doesn't the solver change the bot's action?
         self.stats = {'river_calls': 0, 'solved': 0, 'fallback': 0,
                       'deviated': 0, 'kept_blueprint': 0, 'allin_guard': 0,
-                      'deep_raise_guard': 0, 'premium_no_fold': 0,
+                      'deep_raise_guard': 0, 'premium_no_fold': 0, 'jam_read': 0,
                       # Safe-gadget anchor outcome (Phase 5a): how often the gadget
                       # EXPLOITED (unsafe-v1 cleared by pre-filter/self-check) vs CLAMPED
                       # to a safe gadget solve. 0/0 when safe_gadget is off.
-                      'gadget_exploit': 0, 'gadget_clamp': 0}
+                      'gadget_exploit': 0, 'gadget_clamp': 0,
+                      # Spots the solve could not represent (the bot's hand has ~zero
+                      # reach), played by the explicit fallback instead.
+                      'zero_reach': 0}
 
     # -- BotStrategy interface -------------------------------------------------
     def _pre_solve_guards(self, info_set_key, legal_actions, ps):
@@ -331,6 +392,19 @@ class RiverSubgameSolver(BlueprintStrategy):
         if guarded is not None:
             return guarded
         spec = self._solver_inputs(ps)
+        if spec is None and ps.get('street') == 'river':
+            # The solver skipped this river spot (high SPR). The guards defer the river
+            # to the solver, so without this an untrained faced raise (a 4th+ river
+            # aggression, legal live) would be the blueprint's fold/call coin flip.
+            try:
+                deep = self._facing_deep_raise_guard(info_set_key, legal_actions, ps,
+                                                     allow_river=True)
+            except Exception:
+                self._fallback_count += 1
+                self.stats['fallback'] += 1
+                deep = self._safe_untrained_call(info_set_key, legal_actions, ps)
+            if deep is not None:
+                return deep
         if spec is None:
             exdbg = self._exploit_debug(ps)
             tilted = self._exploit_tilt_dist(info_set_key, legal_actions, ps)
@@ -347,6 +421,14 @@ class RiverSubgameSolver(BlueprintStrategy):
             dist, node, info = self.solve_for_action(**spec)
             return self._gate_and_pick(dist, node, info, info_set_key,
                                        legal_actions, ps, spec, 'river_solver', 'river')
+        except UnsolvableSpot:
+            # Expected, not a defect: the blueprint gives the bot's actual hand ~zero
+            # reach into this spot, so the solve has nothing to say about it. Count it
+            # and play the explicit fallback (no traceback warning).
+            self.stats['zero_reach'] += 1
+            self.last_debug = {'mode': 'zero_reach_fallback', 'street': ps.get('street'),
+                               'solved': False}
+            return self._river_fallback(info_set_key, legal_actions, public_state, ps)
         except Exception:
             # Never crash a live hand -- but LOG (rate-limited, with traceback) so a
             # genuine defect surfaces instead of silently degrading to the blueprint
@@ -359,11 +441,28 @@ class RiverSubgameSolver(BlueprintStrategy):
             if n <= 5 or n % 100 == 0:
                 _LOG.warning("RiverSubgameSolver fell back to blueprint (#%d)",
                              n, exc_info=True)
-            safe = self._safe_untrained_call(info_set_key, legal_actions, ps)
-            if safe is not None:
-                return safe          # untrained faced bet -> never coin-flip on an error
-            action = super().decide(info_set_key, legal_actions, public_state)
-            return self._premium_no_fold(action, legal_actions, ps)
+            return self._river_fallback(info_set_key, legal_actions, public_state, ps)
+
+    def _river_fallback(self, info_set_key, legal_actions, public_state, ps):
+        """Play a river spot the solve could not: an UNTRAINED faced bet is judged by
+        equity (the deep-raise guard, vs the top-fraction range) rather than the
+        blueprint's fold/call coin flip -- 'call' if even that fails; otherwise the
+        blueprint plays."""
+        why = (self.last_debug or {}).get('mode')
+        try:
+            deep = self._facing_deep_raise_guard(info_set_key, legal_actions, ps,
+                                                 allow_river=True)
+        except Exception:
+            deep = None
+        if deep is not None:
+            if self.last_debug is not None:
+                self.last_debug['after'] = why
+            return deep
+        safe = self._safe_untrained_call(info_set_key, legal_actions, ps)
+        if safe is not None:
+            return safe          # untrained faced bet -> never coin-flip on an error
+        action = BlueprintStrategy.decide(self, info_set_key, legal_actions, public_state)
+        return self._premium_no_fold(action, legal_actions, ps)
 
     # -- shared guard + gate/pick (reused by TurnSubgameSolver) ----------------
     def _run_guard(self, legal_actions, ps):
@@ -371,6 +470,7 @@ class RiverSubgameSolver(BlueprintStrategy):
         (never crash a live hand: advance_bot_turns only catches GameError, so an
         unguarded raise here would 500 the hand). Returns the guard action or None,
         and records guard stats / debug. Shared by river decide() and the turn solver."""
+        self._tls.allin_guard_dbg = None             # never report a previous decision's numbers
         try:
             guard = self._facing_allin_guard(legal_actions, ps)
         except Exception:
@@ -382,7 +482,7 @@ class RiverSubgameSolver(BlueprintStrategy):
             self.stats['allin_guard'] += 1
             self.last_debug = {'mode': 'allin_guard', 'street': ps.get('street'),
                                'action': guard, **self._exploit_debug(ps),
-                               **(getattr(self, '_allin_guard_dbg', None) or {})}
+                               **(getattr(self._tls, 'allin_guard_dbg', None) or {})}
         return guard
 
     def _gate_and_pick(self, dist, node, info, info_set_key, legal_actions, ps, spec,
@@ -441,9 +541,8 @@ class RiverSubgameSolver(BlueprintStrategy):
             'converged': bool(info.get('converged', False)),
             'anchor': info.get('anchor'),            # safe-gadget path taken (None = unsafe-v1)
         }
-        # Telemetry: tally exploit vs clamp for the safe-gadget anchors. 'exploit' in the
-        # label = unsafe-v1 was served (pre-filter or self-check cleared it); everything
-        # else ('*_safe_fallback', 'belief', 'blueprint') ran a gadget solve = clamp.
+        # 'exploit' = the direct candidate passed auto's check (or confidence's
+        # heuristic). Other anchors clamp via a gadget or projected-blueprint fallback.
         anchor = info.get('anchor')
         if anchor is not None:
             self.stats['gadget_exploit' if 'exploit' in anchor else 'gadget_clamp'] += 1
@@ -520,6 +619,13 @@ class RiverSubgameSolver(BlueprintStrategy):
         bot_stack = float(ps['p0_stack'] if seat == 0 else ps['p1_stack'])
         if to_call <= 0.0 or to_call < bot_stack - 1e-6:
             return None                              # call leaves money behind -> not near-terminal
+        # V3.11: a flop/turn jam is judged first by the pooled read of how strong human
+        # jams are (gated on its own credible interval, not the tracker's confidence);
+        # when it is not confident the guard continues exactly as before.
+        if self.jam_read is not None and street in ('flop', 'turn'):
+            act = self._jam_read_decision(ps, hole, board, street, to_call, bot_stack, tracker)
+            if act is not None:
+                return act
         # Trust the tracked range only when CONFIDENT *and* INFORMATIVE. A uniform belief
         # held at high confidence (e.g. an on-menu-but-unmodeled jam that left the range
         # unmoved) must NOT be acted on for a whole-stack decision -- that is the BUG-022
@@ -548,7 +654,7 @@ class RiverSubgameSolver(BlueprintStrategy):
         # Surface the numbers the guard decided on (debug overlay): the bot's equity vs the BELIEF,
         # the equity it NEEDS (pot odds), and the chip EV of calling. Lets you judge whether a faced-
         # all-in call/fold was sound (eq >= need = a +EV call) or a belief over/under-estimate.
-        self._allin_guard_dbg = {
+        self._tls.allin_guard_dbg = {
             'guardEq': round(eq, 3),
             'guardNeed': round(call_cost / final_pot, 3) if final_pot > 0 else None,
             'guardEvCall': round(ev_call, 2)}
@@ -558,8 +664,39 @@ class RiverSubgameSolver(BlueprintStrategy):
             return 'fold'
         return None                                  # too close -> defer to blueprint
 
+    def _jam_read_decision(self, ps, hole, board, street, to_call, bot_stack, tracker):
+        """The V3.11 jam read's call/fold at a faced flop/turn all-in, or None (not
+        confident -> the guard's usual path). Mixes in the tracker's equity by the read's
+        data weight (JamRead.decide) only when the tracker's read is TRUSTED (`_trust_read`,
+        the same gate the guard applies): an untrusted tracker must never decide a stack-off
+        through the blend (with little jam data its weight is near 1). Any fault -> None,
+        never a crashed hand."""
+        from ..exploitation.jam_read import pot_type
+        try:
+            pot_mid = float(ps.get('pot') or 0.0)
+            call_cost = min(to_call, bot_stack)
+            final_pot = (pot_mid + to_call if to_call <= bot_stack + 1e-9
+                         else pot_mid - to_call + 2.0 * bot_stack)
+            st_idx = 1 if street == 'flop' else 2
+            spr = spr_bucket('spr5', st_idx, float(ps.get('street_pot') or 3.0))
+            tracker_eq = None
+            if (tracker is not None and self.jam_read.params['p_max'] < 1.0
+                    and self._trust_read(tracker)):
+                tracker_eq = float(tracker.hero_equity(list(hole), list(board), n_runouts=200))
+            act, dbg = self.jam_read.decide(
+                list(hole), list(board), street, pot_type(ps.get('preflop_actions') or []),
+                spr, final_pot, call_cost, self._combo_strength, tracker_eq=tracker_eq)
+        except Exception:
+            self._fallback_count += 1
+            _LOG.warning("jam read failed; using the usual facing-jam guard", exc_info=True)
+            return None
+        self._tls.allin_guard_dbg = {**dbg, 'jamRead': act}
+        if act is not None:
+            self.stats['jam_read'] += 1
+        return act
+
     # -- facing-a-deep-raise guard (preflop / flop / turn, money behind) --------
-    def _facing_deep_raise_guard(self, info_set_key, legal_actions, ps):
+    def _facing_deep_raise_guard(self, info_set_key, legal_actions, ps, allow_river=False):
         """Guard a FACING-a-bet decision (deep raise OR jam) when the blueprint has
         nothing usable at this node -- i.e. a beyond-cap / untrained key.
 
@@ -588,9 +725,12 @@ class RiverSubgameSolver(BlueprintStrategy):
         still never folds a premium. See the equity branch below.
 
         Returns 'call'/'fold', or None to DEFER (river -> solver; trained key ->
-        blueprint; no faced bet; or missing tracker inputs)."""
+        blueprint; no faced bet; or missing tracker inputs). `allow_river` is set only
+        when the river solver skipped the spot (decide); the river's opp_range is the
+        river-ENTRY belief (it has not seen this street's raises), so on the river the
+        guard judges vs the top-fraction range, never the tracked read."""
         street = ps.get('street')
-        if street not in ('preflop', 'flop', 'turn'):
+        if street not in ('preflop', 'flop', 'turn') and not (allow_river and street == 'river'):
             return None                              # river -> full solver downstream
         if 'call' not in legal_actions or 'fold' not in legal_actions:
             return None                              # not facing a bet
@@ -599,11 +739,11 @@ class RiverSubgameSolver(BlueprintStrategy):
         # fallback. A trained key keeps its learned (balanced) mixed strategy.
         if not self._is_untrained(info_set_key, legal_actions):
             return None                              # trained -> defer to blueprint
-        tracker = ps.get('opp_range')
+        tracker = ps.get('opp_range')                # None (no tracking) -> the uninformed range
         hole = ps.get('hole_cards')
         board = ps.get('community')                  # [] preflop is fine
         seat = ps.get('seat')
-        if tracker is None or not hole or board is None or seat is None:
+        if not hole or board is None or seat is None:
             return None
         to_call = float(ps.get('to_call') or 0.0)
         bot_stack = float(ps['p0_stack'] if seat == 0 else ps['p1_stack'])
@@ -624,7 +764,7 @@ class RiverSubgameSolver(BlueprintStrategy):
         # possible range (AA >= ~0.78 equity vs anything > any preflop pot odds), so it
         # NEVER folds; only genuine trash folds. This makes "never fold the nuts to a
         # deep raise" a hard guarantee, independent of the tracker's confidence state.
-        if self._trust_read(tracker):
+        if street != 'river' and tracker is not None and self._trust_read(tracker):
             n_runouts = 600 if street == 'preflop' else 200
             eq = float(tracker.hero_equity(list(hole), list(board), n_runouts=n_runouts))
         elif street == 'preflop':
@@ -703,7 +843,7 @@ class RiverSubgameSolver(BlueprintStrategy):
             return cached
         from ..abstractions.postflop_features import load_centroids
         street = {3: 'flop', 4: 'turn', 5: 'river'}[n_board]
-        centroids, bins = load_centroids(street)
+        centroids, bins = load_centroids(street, self._abs_dir)
         centroids = np.asarray(centroids, dtype=float)
         centers = (np.arange(bins) + 0.5) / bins
         sums = centroids.sum(axis=1)
@@ -935,7 +1075,7 @@ class RiverSubgameSolver(BlueprintStrategy):
         ba = build_board_arrays(board, self._evaluator, self._cards, streets=(3,))  # river solve only uses strg[3]
         idx = hand_index_map(ba)
         tree = build_river_tree(pot_entry, stacks, menu=self.menu,
-                                max_aggressions=LIVE_RIVER_MAX_AGGRESSIONS)
+                                max_aggressions=self.max_aggressions, raise_menu=self.raise_menu)
 
         villain = blend_villain(project_tracker(villain_tracker, ba, idx),
                                 confidence, self.temper_beta)
@@ -956,7 +1096,7 @@ class RiverSubgameSolver(BlueprintStrategy):
         # 1/A and the bot would emit a near-random action. Treat as unsolvable and
         # let decide() fall back to the blueprint cleanly.
         if hero[row] <= 1e-12:
-            raise ValueError("bot hand has ~zero hero reach; solve can't represent it")
+            raise UnsolvableSpot("bot hand has ~zero hero reach; solve can't represent it")
         node, edge_path = self._navigate(tree, river_path)
         if node is None or node.terminal:
             raise ValueError("river path did not land on a decision node")
@@ -988,8 +1128,8 @@ class RiverSubgameSolver(BlueprintStrategy):
         # Treat as unsolvable -> decide() falls back to the blueprint cleanly.
         hero_node_reach = node_reach0 if bot_seat == 0 else node_reach1
         if hero_node_reach[row] <= 1e-12:
-            raise ValueError("bot hand has ~zero reach into the realized node; "
-                             "read-off would be uniform")
+            raise UnsolvableSpot("bot hand has ~zero reach into the realized node; "
+                                 "read-off would be uniform")
         dist = read_action_strategy(cfr, node, hole, ba, idx)
         # Carry the solve context so decide() can run the EV gate without re-solving.
         info.update({'cfr': cfr, 'ba': ba, 'idx': idx,
@@ -1002,39 +1142,47 @@ class RiverSubgameSolver(BlueprintStrategy):
         """Run the river solve under the safe-gadget policy (`anchor`, default
         self.gadget_anchor; 1b passes 'belief' to clamp to the turn promise) and
         return (cfr, info). 'belief'/'blueprint' anchor the re-solving gadget directly
-        (tracked reach vs uniform card-removal range). 'auto' EXPLOITS (unsafe-v1) when
-        that is provably within the blueprint's river best-response on THIS spot, and
-        otherwise falls back to the blueprint-anchored gadget -- the Phase-5a per-spot
-        safety self-check (mirrors tests/test_safe_river_gadget.py). A confidence
-        PRE-FILTER skips the check (and its best-response walks) when the read is already
-        trusted+informative -- the narrow-WRONG belief the self-check guards against is
-        unlikely there.
+        (tracked reach vs uniform card-removal range). 'auto' checks both the exploit
+        candidate and any finite gadget fallback against the SAME projected blueprint
+        BR reference on this tree. A failed gadget check returns that reference policy.
+        Confidence never bypasses the auto check. 'confidence' remains an explicitly
+        heuristic mode that trusts confident reads without this comparison.
 
-        Latency note: 'auto' runs TWO solves (unsafe + gadget) ONLY on the rare spot where
-        the read is untrusted AND the self-check trips; the pre-filter avoids the double
-        solve in the common (trusted) case, and 'belief'/'blueprint' always run one. A SHARED
-        wall-clock deadline (= self.time_budget) caps the double-solve at ONE budget total, so
-        the worst case is ~time_budget (+ a 2s gadget floor), not 2x -- this bounds the session-
-        lock hold time (the served bot holds the DynamoDB session lease while solving)."""
+        Latency note: 'auto' may run TWO solves (unsafe + gadget), with BR walks even
+        for a confident read. It always reserves time for the gadget. A SHARED
+        monotonic deadline includes time spent in projection/BR walks when allocating
+        auto's remaining gadget budget. An expired deadline returns the projected
+        blueprint directly. Individual projection/BR walks remain indivisible, so
+        self.time_budget is not a hard request or session-lock cap. Other anchor
+        modes retain their minimum gadget reserve."""
         import time
         from .blueprint_projection import blueprint_cfv, blueprint_strategy_on_tree
         anchor = anchor or self.gadget_anchor       # 1b may force 'belief' (turn-promise clamp)
         villain_seat = 1 - bot_seat
         raw = self.db.get_average_strategy if self.db else (lambda k: None)
-        _deadline = time.time() + self.time_budget   # shared cap across unsafe + gadget solves
+        _deadline = time.monotonic() + self.time_budget
         # Uniform card-removal villain range -- the robust ('blueprint') anchor + the
         # range the self-check measures exploitability over. PRESENCE mask (uniform=True),
-        # NOT the belief support: an observe()-driven hard zero must not drop a card-possible
-        # hand from the <=blueprint guarantee (the "robust to ANY villain hand" property).
+        # NOT the belief support: an observe()-driven hard zero must not drop a
+        # card-possible hand from the fixed, uniform-range BR comparison.
         uniform_villain = project_tracker(villain_tracker, ba, idx, uniform=True)
 
         def gadget(anchor_villain, optout=None):
+            if anchor == 'auto' and time.monotonic() >= _deadline:
+                return None, None                 # no extra solve past the deadline
             g0, g1 = (hero, anchor_villain) if bot_seat == 0 else (anchor_villain, hero)
             if optout is None:
                 # Opt-out CFVs must be on the SAME reaches the gadget weights with.
                 optout = blueprint_cfv(tree, ba, raw, g0, g1, villain_seat,
-                                       self._postflop_menu)
-            budget = max(2.0, _deadline - time.time())   # remaining of the shared budget (2s floor)
+                                       self._postflop_menu, key_format=db_key_format(self.db) if self.db else None)
+            remaining = _deadline - time.monotonic()
+            if anchor == 'auto':
+                if remaining <= 0.0:              # constructing opt-out CFVs used the rest
+                    return None, None
+                budget = remaining
+            else:
+                # Preserve the historical explicit-anchor/confidence policy.
+                budget = max(2.0, self.time_budget * self._GADGET_RESERVE, remaining)
             return solve_river_gadget(
                 tree, ba, hero, anchor_villain, optout, villain_seat,
                 max_iters=self.max_iters, check_every=self.check_every,
@@ -1049,14 +1197,17 @@ class RiverSubgameSolver(BlueprintStrategy):
             info['anchor'] = 'blueprint'
             return cfr, info
 
-        # --- 'confidence' (A) and 'auto' (B): solve unsafe, exploit on a trusted read ---
+        # Only the explicitly heuristic confidence mode may skip the BR check.
+        # Auto can reject even a confident read, so always reserve its gadget share.
+        trusted = self._trust_read(villain_tracker)
+        trust_without_check = anchor == 'confidence' and trusted
         cfr, info = solve_river(
             tree, ba, reach0, reach1, max_iters=self.max_iters,
             check_every=self.check_every, gap_threshold=self.gap_threshold,
-            time_budget=self.time_budget)
-        if self._trust_read(villain_tracker):
-            info['anchor'] = ('confidence_exploit' if anchor == 'confidence'
-                              else 'auto_exploit_trusted')   # pre-filter: skip the BR walks
+            time_budget=(self.time_budget if trust_without_check
+                         else self.time_budget * (1.0 - self._GADGET_RESERVE)))
+        if trust_without_check:
+            info['anchor'] = 'confidence_exploit'
             return cfr, info
         if anchor == 'confidence':
             # A: untrusted read -> straight to the safe blueprint-anchored gadget. Cheaper
@@ -1067,7 +1218,8 @@ class RiverSubgameSolver(BlueprintStrategy):
             return cfr_g, info_g
         # B 'auto': self-check -- villain best-response (over the robust UNIFORM range) to
         # the unsafe strategy vs to the blueprint -- the exact comparison the battery makes.
-        bp_strat = blueprint_strategy_on_tree(tree, ba, raw, self._postflop_menu)
+        bp_strat = blueprint_strategy_on_tree(tree, ba, raw, self._postflop_menu,
+                                               key_format=db_key_format(self.db) if self.db else None)
         e_unsafe = float((uniform_villain * cfr._br_value(
             tree.root, villain_seat, hero, cfr.average_strategy)).sum())
         e_bp = float((uniform_villain * cfr._br_value(
@@ -1078,9 +1230,24 @@ class RiverSubgameSolver(BlueprintStrategy):
             info['autoSelfCheck'] = diag
             return cfr, info
         cfr_g, info_g = gadget(uniform_villain)          # over-exploiting -> safe gadget
-        info_g['anchor'] = 'auto_safe_fallback'
+        if cfr_g is None:
+            info_g = dict(info, fallbackReason='gadget_budget_exhausted')
+        else:
+            # A gadget's theoretical limit is not a certificate for a finite/time-
+            # truncated iterate. Measure its actual policy before returning it.
+            e_gadget = float((uniform_villain * cfr_g._br_value(
+                tree.root, villain_seat, hero, cfr_g.average_strategy)).sum())
+            info_g['autoGadgetCheck'] = {'eGadget': round(e_gadget, 3),
+                                        'eBlueprint': round(e_bp, 3)}
+            if e_gadget <= e_bp + self._AUTO_SAFE_MARGIN * (abs(e_bp) + 1.0):
+                info_g['anchor'] = 'auto_safe_fallback'
+                info_g['autoSelfCheck'] = diag
+                return cfr_g, info_g
+            info_g['fallbackReason'] = 'gadget_failed_check'
         info_g['autoSelfCheck'] = diag
-        return cfr_g, info_g
+        info_g.update(anchor='auto_blueprint_fallback', converged=False, gap=None,
+                      returnedPolicy='projected_blueprint')
+        return _ProjectedBlueprintPolicy(tree, ba, bp_strat), info_g
 
     # -- navigation along the realized river path ------------------------------
     def _navigate(self, tree, river_path):

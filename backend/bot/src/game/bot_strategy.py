@@ -36,6 +36,39 @@ _JAM_WEIGHTS = _JAM_WEIGHT_SCHEMES.get(os.environ.get('ALLIN_DEEP_JAM_WEIGHT', '
                                        _JAM_WEIGHT_SCHEMES['medium'])
 
 
+def route_dropped_allin(weights, stored, legal_actions):
+    """Deep-stack all-in translation. The blueprint may want to JAM ('allin'), learned when
+    stacks were ~committed. On a DEEP stack a standalone 'allin' isn't legal, so its mass would
+    otherwise spread PROPORTIONALLY into the leftover -- leaking into call/FOLD (the bot folds
+    hands it wanted to commit). Instead route that mass to the legal sized bets/raises weighted
+    by _JAM_WEIGHTS (a jam's closest legal expression is a big bet). Only fires when 'allin'
+    has mass but isn't legal (deep); at low SPR 'allin' IS legal -> untouched. Mutates +
+    returns `weights` ({action: mass} over legal_actions). Disable via
+    ALLIN_DEEP_JAM_ROUTING=0. Shared by the served bot and the evaluation harness (match.py,
+    lbr.py) so they play a blueprint the same way."""
+    if not _DEEP_JAM_ROUTING:
+        return weights
+    am = stored.get('allin', 0.0)
+    if am <= 1e-9 or 'allin' in legal_actions:
+        return weights
+    sized = {}
+    for a in legal_actions:
+        if a.startswith(('bet_', 'raise_')) and '_' in a:
+            w = _JAM_WEIGHTS.get(a.split('_', 1)[1])
+            if w:
+                sized[a] = float(w)
+    tot = sum(sized.values())
+    if tot > 0:
+        for a, m in sized.items():
+            weights[a] = weights.get(a, 0.0) + am * m / tot
+    elif 'call' in legal_actions:
+        # No sized bet legal (e.g. re-raise capped) -> route the jam mass to CALL (the closest
+        # legal "commit") rather than letting it leak proportionally into fold -- closes the
+        # residual of the original bug (review finding, 2026-06-20).
+        weights['call'] = weights.get('call', 0.0) + am
+    return weights
+
+
 class BotStrategy(ABC):
     @abstractmethod
     def decide(self, info_set_key, legal_actions, public_state):
@@ -54,6 +87,17 @@ class BlueprintStrategy(BotStrategy):
     """Looks the situation up in the trained blueprint DB."""
 
     def __init__(self, blueprint_db, purify_threshold=0.0):
+        # Fail closed on a blueprint the serving path can't key, bucket or play. The
+        # caller builds the info-set keys (GameSession, bound to this blueprint with
+        # game_session.session_kwargs), so this only checks the stamps are servable:
+        # a known key format, a verified abstraction dir, a serving menu mode.
+        from ..cfr.keys import require_key_format, KEY_FORMATS
+        require_key_format(blueprint_db, KEY_FORMATS, 'BlueprintStrategy')
+        from ..abstractions.abstraction_set import resolve_abstraction_dir
+        resolve_abstraction_dir(blueprint_db, 'BlueprintStrategy')
+        from ..abstractions.sizing import SERVING_MENU_MODES, require_menu_mode
+        if hasattr(blueprint_db, 'get_metadata'):
+            require_menu_mode(blueprint_db, SERVING_MENU_MODES, 'BlueprintStrategy')
         self.db = blueprint_db
         # Inference-only strategy purification of the blueprint average (see
         # cfr/purification.py). 0.0 = off (default). Applied to the trained-key
@@ -137,34 +181,8 @@ class BlueprintStrategy(BotStrategy):
         return {}
 
     def _route_dropped_allin(self, weights, stored, legal_actions):
-        """Deep-stack all-in translation. The blueprint may want to JAM ('allin'), learned when
-        stacks were ~committed. On a DEEP stack a standalone 'allin' isn't legal, so its mass would
-        otherwise spread PROPORTIONALLY into the leftover -- leaking into call/FOLD (the bot folds
-        hands it wanted to commit). Instead route that mass to the legal sized bets/raises weighted
-        toward the LARGEST (a jam's closest legal expression is the biggest bet), tapering down by
-        bet size. Only fires when 'allin' has mass but isn't legal (deep); at low SPR 'allin' IS
-        legal -> untouched. Mutates + returns `weights`. Disable via ALLIN_DEEP_JAM_ROUTING=0."""
-        if not _DEEP_JAM_ROUTING:
-            return weights
-        am = stored.get('allin', 0.0)
-        if am <= 1e-9 or 'allin' in legal_actions:
-            return weights
-        sized = {}
-        for a in legal_actions:
-            if a.startswith(('bet_', 'raise_')) and '_' in a:
-                w = _JAM_WEIGHTS.get(a.split('_', 1)[1])
-                if w:
-                    sized[a] = float(w)
-        tot = sum(sized.values())
-        if tot > 0:
-            for a, m in sized.items():
-                weights[a] = weights.get(a, 0.0) + am * m / tot
-        elif 'call' in legal_actions:
-            # No sized bet legal (e.g. re-raise capped) -> route the jam mass to CALL (the closest
-            # legal "commit") rather than letting it leak proportionally into fold -- closes the
-            # residual of the original bug (review finding, 2026-06-20).
-            weights['call'] = weights.get('call', 0.0) + am
-        return weights
+        """See route_dropped_allin (module level, shared with the eval harness)."""
+        return route_dropped_allin(weights, stored, legal_actions)
 
     def _state_distribution(self, info_set_key, legal_actions, public_state):
         """Distribution accounting for action translation. When the opponent
@@ -174,8 +192,11 @@ class BlueprintStrategy(BotStrategy):
         is the plain single-key lookup."""
         trans = (public_state or {}).get('translation')
         if trans:
-            blended = translation.blend(
-                trans, lambda key: self._blend_lookup(key, legal_actions))
+            def response(key):
+                if key is None:
+                    return {'call': 1.0} if 'call' in legal_actions else {}
+                return self._blend_lookup(key, legal_actions)
+            blended = translation.blend(trans, response)
             if blended:
                 return blended
         return self._distribution(info_set_key, legal_actions)
@@ -224,6 +245,13 @@ class BlueprintStrategy(BotStrategy):
             w = np.array([float(dist.get(a, 0.0)) for a in legal])
             t = w.sum()
             return w / t if t > 1e-12 else np.ones(n) / n
+        def translated(key, legal, weights):
+            # The stored pattern ends in the nearest real size. Rebuild only
+            # that last response bracket, preserving card/SPR/position fields.
+            trans = [(None if c is None else key[:-1] + c, w) for c, w in weights]
+            dist = self._state_distribution(key, legal, {'translation': trans})
+            return np.array([dist.get(a, 0.0) for a in legal])
+        fn.translated = translated
         return fn
 
 

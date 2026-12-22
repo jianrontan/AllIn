@@ -32,11 +32,14 @@ control variates and a learned value function would tighten it further; this
 already removes the dominant card luck.) Consumes the trajectories recorded by
 match.HeadToHeadMatch(..., record=[...]).
 """
+
+from ..cfr.keys import history_tags
 from itertools import combinations
 
 import numpy as np
 
 from .lbr import LBREvaluator, BotRange, _FULL_DECK
+from ..cfr.keys import spr_bucket
 from ..abstractions.card_abstractions import _PREFLOP_EQUITY
 
 
@@ -118,7 +121,9 @@ class AIVATEstimator:
 
         # c2 (river-runout luck) needs B's range on the TURN board. Two sources:
         #   * 'river_range' (LIVE GameSession path): a snapshot of the bot's OWN on-model
-        #     RangeTracker belief about B at river entry -- duck-types as brange (.hands/.w).
+        #     RangeTracker belief about B BEFORE removing the river -- duck-types as
+        #     brange (.hands/.w). Old unmarked live records used a post-removal range;
+        #     skip that c2 unless action events allow reconstructing a turn range.
         #     More accurate than replaying LBR's BotRange (which can drift from the deployed
         #     tracker; BUG-008), so prefer it when present.
         #   * 'events' (capped match.py path): reconstruct B's range by replaying the
@@ -127,14 +132,19 @@ class AIVATEstimator:
         # the same-range mean over rivers), so c2 stays UNBIASED for any fixed range.
         c2 = 0.0
         rr = rec.get('river_range')
-        if rr is not None:
+        if rr is not None and rr.get('snapshot') == 'pre-river-removal-v1':
             c2 = self._river_correction(hand_a, rec['hand_b'], rr['turn_board'],
                                         rr['river_card'], rr['range'], rr['pot'])
         elif rec.get('events'):
             brange = BotRange(hand_a, self.cards)   # B's hands exclude A's cards
+            street_pot = None                       # pot at the street's start (spr5 keys)
+            patterns = ['', '', '', '']
             for ev in rec['events']:
+                if ev['type'] == 'action':
+                    patterns[ev['street']] = ev['pattern'] + ev.get('char', '')
                 if ev['type'] == 'street_start':
                     st = ev['street']
+                    street_pot = ev['pot']
                     if st == 3:
                         # River chance node: B's range is current (revealed through the
                         # turn, updated through turn actions) and the river is not yet
@@ -147,7 +157,10 @@ class AIVATEstimator:
                 elif ev['type'] == 'action' and ev['seat'] == b_seat:
                     action = ev['legal'][ev['choice']]
                     brange.observe(self.lbr.restricted_probs, action, ev['street'],
-                                   pos_b, ev['pattern'], ev['legal'], ev['vis'])
+                                   pos_b, ev['pattern'], ev['legal'], ev['vis'],
+                                   spr=spr_bucket(self.lbr.key_format, ev['street'], street_pot),
+                                   key_format=self.lbr.key_format,
+                                   tags=history_tags(self.lbr.key_format, ev['street'], patterns))
 
         c1 = self._preflop_eq(hand_a)
 

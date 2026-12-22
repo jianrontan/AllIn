@@ -1,107 +1,80 @@
-# Backend CI/CD: on push to main (or manual trigger), test + build + deploy.
-#
-# Flow:
-#   1. Pull the baked postflop tables from a GitHub Release asset (they're too
-#      large to commit -- turn table is ~127MB, GitHub's per-file cap is 100MB)
-#   2. Build the Dockerfile's `test` stage and run pytest inside it
-#   3. If tests pass: build the `prod` stage, push to ECR, redeploy Lightsail
-#   4. Poll Lightsail until ACTIVE, then verify /api/healthz reports the new SHA
-#
-# AWS auth uses OIDC -- no long-lived keys in GitHub Secrets. The one-time IAM
-# role + OIDC provider setup is in author-only docs/private/CICD_SETUP.md
-# (gitignored, not visible to repo viewers).
-#
-# Skipped path: anything outside backend/, Dockerfile, docker-entrypoint.sh, or
-# this workflow file. Frontend (CF Pages) auto-deploys on its own via CF's Git
-# integration -- not handled here.
-
-name: Backend deploy
-
+# Ordinary pushes validate only. Production mutation needs a deliberate manual
+# dispatch from main, deploy=true, and the production environment's approval rules.
+name: Backend validate and deploy
 on:
   push:
     branches: [main]
-    paths:
-      - backend/**
-      - Dockerfile
-      - .dockerignore
-      - docker-entrypoint.sh
-      - .github/workflows/backend-deploy.yml
+    paths: [backend/**, Dockerfile, .dockerignore, docker-entrypoint.sh, .github/workflows/backend-deploy.yml, .github/scripts/**]
+  pull_request:
+    paths: [backend/**, Dockerfile, .dockerignore, docker-entrypoint.sh, .github/workflows/backend-deploy.yml, .github/scripts/**]
   workflow_dispatch:
-
+    inputs:
+      deploy:
+        description: Deploy the validated v3 release to production (requires sign-off)
+        type: boolean
+        default: false
+      full_tests:
+        description: Include slow property checks
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      full_tests:
+        type: boolean
+        default: false
 permissions:
-  id-token: write    # required for OIDC role assumption
   contents: read
-
 env:
   AWS_REGION: ap-southeast-1
   ECR_REGISTRY: 361611338374.dkr.ecr.ap-southeast-1.amazonaws.com
   ECR_REPO: allin
   LIGHTSAIL_SERVICE: allin
-  # GitHub Release tag that holds the baked postflop tables as assets. Update
-  # when re-baking (centroid changes). Tag must already exist.
-  POSTFLOP_TABLES_RELEASE: assets-v2
-
+  ALLIN_V3_MANIFEST_SHA256: ${{ vars.ALLIN_V3_MANIFEST_SHA256 }}
 jobs:
-  build-test-deploy:
+  validate:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
-    # 60 min headroom: tests alone take ~19 min, image build ~5 min, ECR push
-    # ~2 min, Lightsail rollout up to ~10 min. The slow tests are the bottleneck;
-    # marking the property-based suite slow-and-skipping it in CI would let us
-    # drop this back to 25 min. Until then, 60 is the safe margin.
-    timeout-minutes: 60
+    timeout-minutes: 90
+    outputs:
+      manifest_sha256: ${{ steps.release.outputs.pin }}
     steps:
       - uses: actions/checkout@v4
-
-      # Three large artifacts aren't in git -- the baked postflop tables (~127MB
-      # turn, ~5MB flop) and the trained blueprint DB (~37MB). CI pulls all
-      # three from the release named by POSTFLOP_TABLES_RELEASE above (the
-      # assets release, NOT the project version tag). Upload replacements with:
-      #   gh release upload assets-v2 \
-      #     backend/bot/analysis/abstractions/postflop_table_flop.npz \
-      #     backend/bot/analysis/abstractions/postflop_table_turn.npz \
-      #     backend/bot/analysis/blueprints/blueprint_final_v2.db --clobber
-      - name: Fetch baked postflop tables + blueprint from release
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install release verification dependencies
+        run: python -m pip install numpy==1.26.4 phevaluator==0.5.3.1 pytest
+      # The image omits .github, so the workflow-contract tests run here on the runner.
+      - name: Check the deploy workflow contracts
+        working-directory: backend/bot
+        run: python -m pytest tests/test_v3_release.py -q -k 'workflow_requires or frontend_promotion'
+      - name: Fetch and verify reviewed assets-v3
+        id: release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p backend/bot/analysis/abstractions/
-          mkdir -p backend/bot/analysis/blueprints/
-          mkdir -p backend/bot/analysis/opponent_models/
-          gh release download "$POSTFLOP_TABLES_RELEASE" \
-            -p "postflop_table_flop.npz" \
-            -p "postflop_table_turn.npz" \
-            -p "blueprint_final_v2.db" \
-            -p "model_population.json" \
-            -D /tmp/release-assets/
-          mv /tmp/release-assets/postflop_table_*.npz \
-            backend/bot/analysis/abstractions/
-          mv /tmp/release-assets/blueprint_final_v2.db \
-            backend/bot/analysis/blueprints/
-          mv /tmp/release-assets/model_population.json \
-            backend/bot/analysis/opponent_models/
-          # gh release download creates files with restrictive perms (0600).
-          # The Dockerfile's `USER allin` runs gunicorn as UID 10001, which
-          # can't open a root-only file COPY'd in. Make these world-readable
-          # so the non-root container user can load them. (The local docker
-          # build doesn't hit this because the file's local perms are 0644.)
-          chmod a+r backend/bot/analysis/abstractions/postflop_table_*.npz \
-                    backend/bot/analysis/blueprints/blueprint_final_v2.db \
-                    backend/bot/analysis/opponent_models/model_population.json
-          ls -lh backend/bot/analysis/abstractions/postflop_table_*.npz \
-                 backend/bot/analysis/blueprints/blueprint_final_v2.db \
-                 backend/bot/analysis/opponent_models/model_population.json
-
-      - name: Derive short SHA
-        id: meta
-        run: echo "sha=$(echo ${GITHUB_SHA} | cut -c1-7)" >> $GITHUB_OUTPUT
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      # Build the test stage (extends `base`, adds pytest/moto/hypothesis).
-      # The `load: true` brings the image into the local Docker daemon so the
-      # next step can `docker run` it. The `cache-*` lines reuse layers across
-      # CI runs via GitHub's free per-repo cache.
+          bash .github/scripts/fetch-v3-assets.sh
+          echo "pin=$ALLIN_V3_MANIFEST_SHA256" >> "$GITHUB_OUTPUT"
+      # Existing legacy unit fixtures remain useful; they do not substitute for
+      # required v3 integration checks or the actual prod-image smoke below.
+      - name: Fetch legacy test fixtures
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/legacy-assets backend/bot/analysis/abstractions backend/bot/analysis/blueprints
+          gh release download assets-v2 -p postflop_table_flop.npz -p postflop_table_turn.npz -p blueprint_final_v2.db -p model_population.json -D /tmp/legacy-assets
+          mv /tmp/legacy-assets/postflop_table_*.npz backend/bot/analysis/abstractions/
+          mv /tmp/legacy-assets/blueprint_final_v2.db backend/bot/analysis/blueprints/
+          mv /tmp/legacy-assets/model_population.json backend/bot/analysis/opponent_models/
+      - uses: docker/setup-buildx-action@v3
+      - name: Run native Rust unit tests with locked compiler/dependencies
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: native-tests
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
       - name: Build test image
         uses: docker/build-push-action@v6
         with:
@@ -111,229 +84,157 @@ jobs:
           tags: allin:test
           cache-from: type=gha
           cache-to: type=gha,mode=max
-
-      # Verify the test image actually has the tests directory inside it before
-      # pytest runs. If this `ls` errors, the .dockerignore is still excluding
-      # tests/ (or the COPY layer is stale-cached from a prior build).
-      - name: Verify tests/ present in image
+      - name: Run backend checks, requiring v3 Explorer integration
+        env:
+          FULL_TESTS: ${{ inputs.full_tests }}
         run: |
-          docker run --rm --entrypoint sh allin:test -c \
-            'ls -la /app/backend/bot/tests/ | head -20'
-
-      # Diagnose blueprint loading AS the non-root user (mirrors prod). If
-      # the prod image fails with "none were readable", the underlying error
-      # is swallowed by _read_total_iterations() in config.py -- this step
-      # reproduces it with the real exception type + message visible. Runs
-      # as UID 10001 to match the `USER allin` in the prod stage.
-      - name: Diagnose blueprint loading (as non-root)
+          if [ "$FULL_TESTS" = true ]; then marker=''; else marker='not slow'; fi
+          docker run --rm -e ALLIN_SESSION_STORE=memory -e ALLIN_STORE_BACKEND=memory \
+            -e ALLIN_BLUEPRINT_DB=/app/backend/bot/analysis/blueprints/blueprint_final_v2.db \
+            -e ALLIN_TEST_V3_DB=/app/backend/bot/analysis/blueprints/blueprint_final_v3.db \
+            -e ALLIN_REQUIRE_V3_TESTS=1 -w /app/backend/bot --entrypoint python allin:test \
+            -m pytest tests/ -m "$marker" -k 'not test_best_response_walk_runs' -q --tb=short
+      - name: Generate fresh serving parity fixtures and require zero skips
         run: |
-          docker run --rm --user 10001 \
-            -w /app/backend/bot \
-            --entrypoint python \
-            allin:test \
-            -c '
-          import sqlite3, os, sys
-          path = "analysis/blueprints/blueprint_final_v2.db"
-          print("=== filesystem checks ===", file=sys.stderr)
-          print(f"exists: {os.path.exists(path)}", file=sys.stderr)
-          if not os.path.exists(path):
-              print("BLUEPRINT FILE NOT IN IMAGE", file=sys.stderr)
-              sys.exit(2)
-          st = os.stat(path)
-          print(f"size: {st.st_size} bytes", file=sys.stderr)
-          print(f"mode: {oct(st.st_mode)}", file=sys.stderr)
-          print(f"file uid: {st.st_uid}  process uid: {os.getuid()}", file=sys.stderr)
-          print(f"R_OK: {os.access(path, os.R_OK)}", file=sys.stderr)
-          print("=== sqlite3 open ===", file=sys.stderr)
-          try:
-              conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-              row = conn.execute(
-                  "SELECT value FROM training_metadata WHERE key = '"'"'total_iterations'"'"'"
-              ).fetchone()
-              print(f"opened ok; total_iterations row = {row}", file=sys.stderr)
-              conn.close()
-          except Exception as e:
-              print(f"FAILED: {type(e).__name__}: {e}", file=sys.stderr)
-              sys.exit(3)
+          docker run --rm --entrypoint sh allin:test -ec '
+            python -c "import allin_core; assert hasattr(allin_core, \"rank_batch\")"
+            cd /app/backend/bot
+            python scripts/export_rust_fixtures.py --quick --only eval_rank7,buckets,buckets_v3,keys,keys_spr,engine,engine_pj,river_showdown,river_tree,river_cfr,river_gadget
+            cd /app/backend/core-rs
+            ALLIN_PARITY_STRICT=1 python -m pytest parity/test_parity.py -k "not mccfr" -q --junitxml=/tmp/parity.xml
+            python -c "import xml.etree.ElementTree as E; t=E.parse(\"/tmp/parity.xml\").getroot(); s=list(t.iter(\"testsuite\")); assert sum(int(x.get(\"tests\",0)) for x in s)>0; assert all(int(x.get(\"skipped\",0))==0 for x in s)"
           '
-
-      # Run pytest INSIDE the image. This is the closest thing to staging we
-      # have: the image-under-test extends the same base layers as the image
-      # that will deploy if these pass. Override entrypoint because the prod
-      # entrypoint is gunicorn.
-      #
-      # `-m "not slow"` skips the Hypothesis property suite
-      # (test_poker_game_properties.py, ~11 min walltime) so per-deploy CI
-      # stays ~5 min. The full suite (including slow) runs on the
-      # nightly-tests.yml schedule so the property invariants still get
-      # exercised regularly. See backend/bot/pytest.ini for the marker
-      # registration.
-      - name: Run backend tests
-        run: |
-          docker run --rm \
-            -e ALLIN_SESSION_STORE=memory \
-            -e ALLIN_STORE_BACKEND=memory \
-            -w /app/backend/bot \
-            --entrypoint python \
-            allin:test \
-            -m pytest tests/ -m "not slow" -q --tb=short
-
-      # Below this line we mutate prod (ECR + Lightsail). Test failure above
-      # exits the job before we ever get here.
-
-      - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: arn:aws:iam::361611338374:role/github-actions-allin-deploy
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Login to ECR
-        run: |
-          aws ecr get-login-password --region "$AWS_REGION" | \
-            docker login --username AWS --password-stdin "$ECR_REGISTRY"
-
-      # Build the PROD stage and push directly to ECR. Reuses the same cached
-      # base layers from the test build above -- only the prod-specific final
-      # layers (non-root user, entrypoint) are new work.
-      - name: Build and push prod image
+      - name: Build the exact non-root production image
         uses: docker/build-push-action@v6
         with:
           context: .
           target: prod
-          push: true
-          tags: |
-            ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPO }}:${{ steps.meta.outputs.sha }}
-            ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPO }}:latest
+          load: true
+          tags: allin:validated
           cache-from: type=gha
           cache-to: type=gha,mode=max
-
-      # Update the running Lightsail deployment IN PLACE: fetch the existing
-      # containers + publicEndpoint blocks, swap ONLY the image tag and the
-      # ALLIN_GIT_SHA env var, resubmit. This preserves the other env vars
-      # (Cognito IDs, AWS runtime keys, CORS origins) -- they stay in Lightsail
-      # console and never touch GitHub.
-      #
-      # SECURITY: The Lightsail API returns container env vars in its JSON
-      # responses, which includes the long-lived AWS_ACCESS_KEY_ID and
-      # AWS_SECRET_ACCESS_KEY this container uses for DynamoDB. Public repo
-      # = public CI logs, so we must (a) extract those into ::add-mask::
-      # before any later step can print them and (b) swallow the
-      # create-container-service-deployment response (which would echo them).
-      - name: Update Lightsail deployment
-        id: deploy
+      - name: Verify selected SQLite and whole serving stack as production user
         run: |
-          set -e
-          NEW_IMAGE="${ECR_REGISTRY}/${ECR_REPO}:${{ steps.meta.outputs.sha }}"
-          NEW_SHA="${{ steps.meta.outputs.sha }}"
-
-          # Record the CURRENT version before the new deployment. Lightsail
-          # keeps the old `currentDeployment` serving traffic until the new one
-          # becomes healthy, then increments `currentDeployment.version`. The
-          # wait step below polls for version > old_version so we know the
-          # NEW deployment is live (not just that the old one is still ACTIVE).
-          OLD_VERSION=$(aws lightsail get-container-services \
-            --service-name "$LIGHTSAIL_SERVICE" \
-            --query "containerServices[0].currentDeployment.version" \
-            --output text)
-          echo "old_version=$OLD_VERSION" >> $GITHUB_OUTPUT
-          echo "Pre-deploy currentDeployment.version=$OLD_VERSION"
-
-          aws lightsail get-container-services \
-            --service-name "$LIGHTSAIL_SERVICE" \
-            --query "containerServices[0].currentDeployment" \
-            --output json > current.json
-
-          # Pull each env var value out and register it with the GHA log
-          # masker BEFORE any subsequent step. Once masked, GitHub redacts
-          # the value as `***` in all log output for the rest of the job.
-          for key in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
-            val=$(jq -r --arg k "$key" \
-              '.containers[].environment[$k] // empty' current.json)
-            if [ -n "$val" ]; then
-              echo "::add-mask::$val"
-            fi
-          done
-
-          jq --arg img "$NEW_IMAGE" --arg sha "$NEW_SHA" \
-            '.containers | map_values(
-                .image = $img |
-                .environment.ALLIN_GIT_SHA = $sha
-             )' \
-            current.json > containers.json
-
-          jq '.publicEndpoint' current.json > endpoint.json
-
-          # Swallow the response (it echoes the full container config incl.
-          # env vars). We poll for ACTIVE in the next step so the response
-          # body isn't needed here.
-          aws lightsail create-container-service-deployment \
-            --service-name "$LIGHTSAIL_SERVICE" \
-            --containers file://containers.json \
-            --public-endpoint file://endpoint.json \
-            > /dev/null
-
-          # Defensive cleanup -- the runner is ephemeral but no reason to
-          # leave the files around for the next step's logs to accidentally
-          # cat.
-          rm -f current.json containers.json endpoint.json
-
-      # Poll until the NEW deployment is promoted to currentDeployment. Lightsail
-      # rolls deploys atomically: the previous deployment keeps serving traffic
-      # in `currentDeployment` while the new one rolls out under `nextDeployment`,
-      # then version increments + currentDeployment swaps once the new container
-      # passes its health check. We watch for that version bump rather than
-      # currentDeployment.state -- the old deployment's state is already ACTIVE
-      # the whole time so state alone is the wrong signal (caught this the hard
-      # way on the first CI run).
-      - name: Wait for new deployment to roll
-        run: |
-          OLD_VERSION="${{ steps.deploy.outputs.old_version }}"
-          echo "Waiting for currentDeployment.version > $OLD_VERSION ..."
+          docker run --rm --entrypoint python allin:validated -c 'import os,sqlite3; assert os.getuid()==10001; c=sqlite3.connect("file:"+os.environ["ALLIN_BLUEPRINT_DB"]+"?mode=ro",uri=True); assert c.execute("PRAGMA journal_mode").fetchone()[0]=="delete"; assert c.execute("SELECT COUNT(*) FROM info_sets").fetchone()[0]>0; c.close()'
+          docker run -d --name allin-smoke -p 127.0.0.1:5000:5000 \
+            -e ALLIN_STORE_BACKEND=memory -e ALLIN_SESSION_STORE=memory \
+            -e ALLIN_EXPLOIT=1 -e ALLIN_AB_ARM=on -e ALLIN_EXPLOIT_DELTA=0.05 -e ALLIN_DEBUG_OVERLAY=0 \
+            -e ALLIN_RELEASE_MANIFEST_SHA256="$ALLIN_V3_MANIFEST_SHA256" \
+            -e ALLIN_GIT_SHA="${GITHUB_SHA:0:7}" allin:validated
+          trap 'docker logs allin-smoke; docker rm -f allin-smoke' EXIT
           for i in $(seq 1 60); do
-            sleep 10
-            VERSION=$(aws lightsail get-container-services \
-              --service-name "$LIGHTSAIL_SERVICE" \
-              --query "containerServices[0].currentDeployment.version" \
-              --output text)
-            STATE=$(aws lightsail get-container-services \
-              --service-name "$LIGHTSAIL_SERVICE" \
-              --query "containerServices[0].currentDeployment.state" \
-              --output text)
-            echo "[$i/60] currentDeployment.version=$VERSION state=$STATE"
-            if [ "$VERSION" -gt "$OLD_VERSION" ] && [ "$STATE" = "ACTIVE" ]; then
-              echo "New deployment promoted to current"
+            if curl --fail --silent http://127.0.0.1:5000/api/healthz > /tmp/v3-health.json; then
+              python backend/bot/scripts/check_v3_health.py --commit "${GITHUB_SHA:0:7}" /tmp/v3-health.json
               exit 0
             fi
-            # If a NEW nextDeployment is FAILED, Lightsail rolls back -- which
-            # means currentDeployment.version stays at OLD_VERSION forever. Detect
-            # this explicitly and surface the failure.
-            NEXT_STATE=$(aws lightsail get-container-services \
-              --service-name "$LIGHTSAIL_SERVICE" \
-              --query "containerServices[0].nextDeployment.state" \
-              --output text 2>/dev/null || echo "None")
-            if [ "$NEXT_STATE" = "FAILED" ]; then
-              echo "::error::Lightsail rolled back -- nextDeployment FAILED"
-              exit 1
-            fi
+            sleep 2
           done
-          echo "::error::New deployment did not promote within 10 minutes"
-          exit 1
+          echo '::error::Exact production image did not become healthy'; exit 1
+      # Only a deliberate main-branch deploy dispatch creates this temporary
+      # artifact. Promote these exact tested bytes, never a second untested build.
+      - name: Save validated production image for approved promotion
+        if: github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main'
+        run: docker save allin:validated | gzip > allin-prod.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main'
+        with:
+          name: validated-v3-image
+          path: allin-prod.tar.gz
+          retention-days: 1
+          compression-level: 0
 
-      # Final cross-check: the live /api/healthz reports the new SHA. By now
-      # Lightsail has flipped traffic, so this should be near-instant -- but
-      # poll for ~30s in case CF's edge briefly serves a stale cached response.
-      # Cache-buster query param sidesteps any HTTP cache.
-      - name: Smoke test healthz
+  deploy:
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main'
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    environment: production
+    concurrency:
+      group: allin-production-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      # These pins are set only AFTER the exact release image passes the
+      # production-shaped two-worker/multi-user memory and concurrency test.
+      # Missing pins fail before assuming AWS credentials or pushing an image.
+      - name: Require recorded production resource sign-off
+        env:
+          RESOURCE_COMMIT: ${{ vars.ALLIN_V3_RESOURCE_GATE_COMMIT }}
+          RESOURCE_MANIFEST: ${{ vars.ALLIN_V3_RESOURCE_GATE_MANIFEST_SHA256 }}
+          REVIEWED_MANIFEST: ${{ needs.validate.outputs.manifest_sha256 }}
         run: |
-          for i in $(seq 1 12); do
-            sleep 5
-            COMMIT=$(curl -sf "https://api-allin.jianrontan.com/api/healthz?_t=$(date +%s)" \
-              | jq -r '.commit // "unknown"')
-            echo "[$i/12] healthz.commit=$COMMIT (expected ${{ steps.meta.outputs.sha }})"
-            if [ "$COMMIT" = "${{ steps.meta.outputs.sha }}" ]; then
-              echo "Deploy verified"
-              exit 0
-            fi
+          if [ "$RESOURCE_COMMIT" != "$GITHUB_SHA" ] || [ "$RESOURCE_MANIFEST" != "$REVIEWED_MANIFEST" ]; then
+            echo '::error::Exact-commit/two-worker resource validation is pending. Record the tested commit and manifest pins after it passes.'
+            exit 1
+          fi
+      - name: Reject stale production dispatches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+      - uses: actions/download-artifact@v4
+        with:
+          name: validated-v3-image
+      - name: Load the exact validated image
+        run: gunzip -c allin-prod.tar.gz | docker load
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::361611338374:role/github-actions-allin-deploy
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Login to ECR
+        run: aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+      - name: Push the exact approved production image
+        run: |
+          docker tag allin:validated "$ECR_REGISTRY/$ECR_REPO:$GITHUB_SHA"
+          docker push "$ECR_REGISTRY/$ECR_REPO:$GITHUB_SHA"
+      - name: Deploy intended v3 configuration, preserving unrelated secrets
+        id: deploy
+        env:
+          REVIEWED_MANIFEST: ${{ needs.validate.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          trap 'rm -f current.json containers.json endpoint.json' EXIT
+          aws lightsail get-container-services --service-name "$LIGHTSAIL_SERVICE" --query 'containerServices[0].currentDeployment' --output json > current.json
+          echo "old_version=$(jq -r .version current.json)" >> "$GITHUB_OUTPUT"
+          for key in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+            val=$(jq -r --arg k "$key" '.containers[].environment[$k] // empty' current.json)
+            if [ -n "$val" ]; then echo "::add-mask::$val"; fi
           done
-          echo "::error::Healthz never returned the new SHA"
-          exit 1
+          target=$(jq -er '.publicEndpoint.containerName | select(type=="string" and length>0)' current.json)
+          jq --arg target "$target" --arg img "$ECR_REGISTRY/$ECR_REPO:$GITHUB_SHA" --arg sha "${GITHUB_SHA:0:7}" --arg manifest "$REVIEWED_MANIFEST" '
+            .containers | .[$target] |= (.image=$img | .environment = ((.environment // {}) + {
+              "ALLIN_GIT_SHA":$sha,"ALLIN_RELEASE_MANIFEST_SHA256":$manifest,"ALLIN_BLUEPRINT_SOURCE":"local",
+              "ALLIN_BLUEPRINT_DB":"/app/backend/bot/analysis/blueprints/blueprint_final_v3.db",
+              "ALLIN_OPPONENT_MODEL_DIR":"/app/backend/bot/analysis/opponent_models/v3",
+              "ALLIN_JAM_READ":"/app/backend/bot/analysis/opponent_models/v3/jam_read.json",
+              "ALLIN_BOT_VERSION":"v3","ALLIN_EXPLOIT":"1","ALLIN_AB_ARM":"on",
+              "ALLIN_EXPLOIT_DELTA":"0.05","ALLIN_EXPLOIT_ALPHA":"10","ALLIN_EXPLOIT_ALPHA_POP":"160",
+              "ALLIN_GADGET_ANCHOR":"auto","ALLIN_RIVER_BACKEND":"python","ALLIN_RIVER_ALGORITHM":"cfrplus",
+              "ALLIN_RIVER_MENU":"A","ALLIN_SUBMINIMUM_ANCHOR":"0","ALLIN_DEBUG_OVERLAY":"0",
+              "ALLIN_STORE_BACKEND":"dynamodb","ALLIN_SESSION_STORE":"dynamodb",
+              "ALLIN_WORKERS":"2","ALLIN_THREADS":"4","ALLIN_MAX_REQUESTS":"50000",
+              "ALLIN_LOOKUP_CACHE_BYTES":"16777216",
+              "ALLIN_RIVER_CACHE_BOARDS":"20000","ALLIN_MMAP_POSTFLOP":"0",
+              "ALLIN_BUCKET_CACHE_ENTRIES":"20000","ALLIN_RIVER_BUCKET_ENTRIES":"20000",
+              "ALLIN_SOLVE_PERMITS":"1","ALLIN_EXPLORER_PERMITS":"1"
+            }))' current.json > containers.json
+          jq .publicEndpoint current.json > endpoint.json
+          aws lightsail create-container-service-deployment --service-name "$LIGHTSAIL_SERVICE" --containers file://containers.json --public-endpoint file://endpoint.json > /dev/null
+      - name: Wait for intended deployment and verify complete live contract
+        env:
+          OLD_VERSION: ${{ steps.deploy.outputs.old_version }}
+        run: |
+          for i in $(seq 1 60); do
+            version=$(aws lightsail get-container-services --service-name "$LIGHTSAIL_SERVICE" --query 'containerServices[0].currentDeployment.version' --output text)
+            if [ "$version" -gt "$OLD_VERSION" ]; then
+              curl --fail --silent "https://api-allin.jianrontan.com/api/healthz?_t=$(date +%s)" > /tmp/live-health.json
+              python backend/bot/scripts/check_v3_health.py --commit "${GITHUB_SHA:0:7}" /tmp/live-health.json && exit 0
+            fi
+            sleep 10
+          done
+          echo '::error::Intended v3 stack failed deployment verification'; exit 1

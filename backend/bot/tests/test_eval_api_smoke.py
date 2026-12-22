@@ -13,6 +13,8 @@ import math
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 _passed = _failed = 0
@@ -26,6 +28,7 @@ def check(name, cond, extra=''):
     else:
         _failed += 1
         print(f"FAIL {name} {extra}")
+    assert cond, f"{name} {extra}"   # fail under pytest too, not just the __main__ count
 
 
 class _UniformDB:
@@ -34,6 +37,7 @@ class _UniformDB:
         return None
 
 
+@pytest.mark.slow
 def test_best_response_walk_runs():
     from src.evaluation.best_response import BestResponseEvaluator
     ev = BestResponseEvaluator(_UniformDB(), seed=1)
@@ -46,15 +50,13 @@ def test_best_response_walk_runs():
 
 
 def test_health_endpoint():
-    # Importing the API resolves a blueprint + loads tables; skip if unavailable.
-    try:
-        api_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
-            os.path.abspath(__file__)))), 'api')
-        sys.path.insert(0, api_dir)
-        import strategy_api
-    except Exception as e:
-        print(f"SKIP test_health_endpoint (API import failed: {e!r})")
-        return
+    # Importing the API resolves a blueprint + loads tables. It must not raise: a
+    # missing/unloadable blueprint leaves the API degraded (healthz 503), so an import
+    # error here is a real defect (it used to be swallowed as a SKIP).
+    api_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))), 'api')
+    sys.path.insert(0, api_dir)
+    import strategy_api
     # Call the view inside an app context (avoids a werkzeug test_client version
     # quirk with `as_tuple`); still exercises the real endpoint handler. The
     # view always returns (Response, status_code) -- the status is the rolling-
@@ -65,6 +67,11 @@ def test_health_endpoint():
         body = resp.get_json()
     check('/api/test reports a status', bool(body) and 'status' in body, f'(got {body})')
     check('/api/test reports the active blueprint', 'blueprint' in body, f'(got {body})')
+    if body.get('status') == 'ok':
+        caps = body.get('bucketCaches') or {}
+        check('/api/test reports the bucket-cache limits in force',
+              set(caps) == {'bucketEntries', 'riverBucketEntries', 'riverBoards'}
+              and all(type(v) is int and v > 0 for v in caps.values()), f'(got {caps})')
 
 
 if __name__ == '__main__':

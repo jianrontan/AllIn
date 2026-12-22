@@ -31,10 +31,11 @@ POSTFLOP_GRID_CAPPED = [('s', 0.33), ('m', 0.66), ('l', 1.0), ('o', 1.5), ('2', 
 
 
 def postflop_grid_for(menu_mode):
-    """The default postflop translation grid for a menu_mode. Only 'capped' has the
-    2.0x ('2') point; 'control' and 'capped_no2' both top out at 1.5x ('o'), so they
-    use the base grid."""
-    return list(POSTFLOP_GRID_CAPPED if menu_mode == 'capped' else POSTFLOP_GRID)
+    """The default postflop translation grid for a menu_mode. 'capped' and
+    'capped_pj' (same postflop menu) have the 2.0x ('2') point; 'control' and
+    'capped_no2' both top out at 1.5x ('o'), so they use the base grid."""
+    return list(POSTFLOP_GRID_CAPPED if menu_mode in ('capped', 'capped_pj')
+                else POSTFLOP_GRID)
 
 
 def eff_fraction(total_add, to_call, pot):
@@ -62,7 +63,10 @@ def preflop_grid(num_aggr, committed_actor, to_call, pot, open_chips, raise_mult
       raise_mult : {size_name: pot-after-call multiplier}  (sizing.PREFLOP_RAISE_MULT)
       size_char  : {size_name: char}              (e.g. {'small':'s',...})
     num_aggr == 0 -> first-in open (absolute ladder, scored on the eff_fraction
-    axis); else 3-bet/4-bet (eff_frac == the multiplier). This is the single
+    axis); else 3-bet/4-bet: the engine raises TO `mult * pot_after_call + to_call`
+    (PokerGame.calculate_raise_amount), so the actor ADDS that minus what it already
+    committed this street, and its eff fraction is mult - committed / pot_after_call
+    (0.41 / 0.75 / 1.25 for a 3-bet vs a 2BB open, not 0.66 / 1.0 / 1.5). This is the single
     definition the live API (_preflop_grid) and the LBR victim model share so they
     can't drift -- same discipline as keys.py / sizing.py."""
     grid = {}
@@ -71,7 +75,8 @@ def preflop_grid(num_aggr, committed_actor, to_call, pot, open_chips, raise_mult
             grid[size_char[size]] = eff_fraction(total - committed_actor, to_call, pot)
     else:
         for size, mult in raise_mult.items():
-            grid[size_char[size]] = mult
+            total = mult * (pot + to_call) + to_call - committed_actor
+            grid[size_char[size]] = eff_fraction(total, to_call, pot)
     return sorted(grid.items(), key=lambda cf: cf[1])
 
 
@@ -84,7 +89,7 @@ def pseudo_harmonic_weight(x, a, b):
     return ((b - x) * (1.0 + a)) / ((b - a) * (1.0 + x))
 
 
-def translate_bet(eff_frac, grid):
+def translate_bet(eff_frac, grid, *, zero_anchor=False):
     """Map an off-grid bet fraction onto the node's trained grid.
 
     grid : sorted [(char, frac), ...] (ascending) of the sizes available at this
@@ -92,12 +97,21 @@ def translate_bet(eff_frac, grid):
     Returns [(char, weight), ...] (1 or 2 entries). A fraction on a grid point
     returns that single char; one between two returns both pseudo-harmonically
     weighted; one at/below the smallest or at/above the largest clamps.
+    With zero_anchor=True, a nonnegative fraction below the smallest positive
+    size instead blends with (None, weight), the synthetic call-only response.
+    Callers must handle None without constructing a blueprint key. This option
+    is for postflop opening bets, not preflop opens or raises.
     """
     if not grid:
         return []
     chars = [c for c, _ in grid]
     fracs = [f for _, f in grid]
 
+    if zero_anchor and 0 <= eff_frac < fracs[0]:
+        # None denotes the synthetic zero-size response: call, never fold.
+        # It is not an action character and must never enter a blueprint key.
+        w = pseudo_harmonic_weight(eff_frac, 0.0, fracs[0])
+        return [(None, w), (chars[0], 1.0 - w)]
     if eff_frac <= fracs[0]:
         return [(chars[0], 1.0)]
     if eff_frac >= fracs[-1]:

@@ -16,6 +16,8 @@ Design notes
 * Cards are stored in engine format (SuitRank); conversion to display format
   happens only in public_view().
 """
+
+from ..cfr.keys import history_tags, logged_patterns
 import copy
 import json
 import os
@@ -26,10 +28,10 @@ _LOG = logging.getLogger(__name__)
 
 from ..cfr.poker_game import (
     PokerGame, STARTING_STACK, _is_custom, _custom_total, make_custom_action)
-from ..cfr.keys import action_char, make_info_set_key
+from ..cfr.keys import action_char, make_info_set_key, spr_bucket
 from ..cfr.keys import STREET_NAMES as _STREET_NAMES, BOARD_COUNT as _BOARD_COUNT
 from ..cfr import translation
-from ..abstractions.card_abstractions import CardAbstraction
+from ..abstractions.card_abstractions import shared_card_abstraction
 from ..abstractions.hand_evaluator import HandEvaluator, RANK_MAP
 from .cards import shuffled_deck, to_display_list
 from .range_tracker import RangeTracker
@@ -92,12 +94,31 @@ class GameError(Exception):
 # silently produce engines that don't match the persisted state).
 _DEFAULT_MENU_MODE = 'control'
 _DEFAULT_MAX_RAISES_PER_STREET = float('inf')
+_DEFAULT_KEY_FORMAT = 'v2'
+# Aggressions per street the blueprint TRAINS under (PokerGame's default
+# max_raises_per_street=2 -> 1 bet + 2 raises). Live play uncaps re-raises, so the
+# preflop cap jam (capped_pj) is placed here, at the trained cap, not at the engine's.
+_TRAINED_AGGRESSIONS = 3
+
+
+def session_kwargs(blueprint_db):
+    """The GameSession arguments that bind a session to a blueprint: its menu mode,
+    key format and verified card-abstraction directory. Every reader of a blueprint
+    must build keys and buckets the way it was trained, so the transport builds
+    sessions with **session_kwargs(db) instead of passing these one by one."""
+    from ..abstractions.sizing import db_menu_mode
+    from ..abstractions.abstraction_set import resolve_abstraction_dir
+    from ..cfr.keys import db_key_format
+    return {'menu_mode': db_menu_mode(blueprint_db),
+            'key_format': db_key_format(blueprint_db),
+            'abstraction_dir': resolve_abstraction_dir(blueprint_db, 'GameSession')}
 
 
 class GameSession:
     def __init__(self, data, strategy_fn=None, menu_mode=_DEFAULT_MENU_MODE,
                  max_raises_per_street=_DEFAULT_MAX_RAISES_PER_STREET,
-                 hero_strategy_fn=None):
+                 hero_strategy_fn=None, key_format=_DEFAULT_KEY_FORMAT,
+                 abstraction_dir=None):
         self.data = data
         # The serving engine MUST use the same action abstraction the served
         # blueprint was trained under. Serving a 'capped' blueprint through a
@@ -113,15 +134,21 @@ class GameSession:
         # stopgap until the Phase-4 deep-raise solver. See PokerGame.__init__.
         # max_raises_per_street defaults to inf (LIVE serving — uncapped re-raises);
         # tests pass the trained cap (2) to exercise the capped-engine invariants.
-        from ..abstractions.sizing import postflop_menu_for, is_capped_mode
-        if is_capped_mode(menu_mode):                # 'capped' | 'capped_no2'
-            self.game = PokerGame(postflop_menu=postflop_menu_for(menu_mode),
-                                  voluntary_allin=False,
-                                  max_raises_per_street=max_raises_per_street)
-        else:
-            self.game = PokerGame(max_raises_per_street=max_raises_per_street)
+        from ..abstractions.sizing import game_kwargs
+        self.game = PokerGame(**game_kwargs(menu_mode),
+                              max_raises_per_street=max_raises_per_street)
         self.menu_mode = menu_mode
-        self.cards = CardAbstraction()
+        from ..abstractions.sizing import has_preflop_cap_jam
+        self._cap_jam = has_preflop_cap_jam(menu_mode)
+        # The blueprint's key format ('v2' / 'spr5': flop/turn keys carry the street-start
+        # SPR bucket) and card abstraction (None = the root v2 tables). One shared
+        # CardAbstraction per directory: the baked tables are loaded once per process,
+        # not once per request (a session is rebuilt from JSON on every request).
+        spr_bucket(key_format, 0, 3.0)               # validates the format name
+        self.key_format = key_format
+        if 'street_patterns' not in self.data:
+            self.data['street_patterns'] = logged_patterns(self.data.get('action_log', []))
+        self.cards = shared_card_abstraction(abstraction_dir)
         self.evaluator = HandEvaluator()
         # Opponent model for the hand-level range tracker (Phase 3). A callback
         # strategy_fn(key, legal)->probs; the live API injects the blueprint's
@@ -144,13 +171,15 @@ class GameSession:
     def new(cls, session_id, player_id, strategy_fn=None,
             menu_mode=_DEFAULT_MENU_MODE,
             max_raises_per_street=_DEFAULT_MAX_RAISES_PER_STREET,
-            hero_strategy_fn=None):
+            hero_strategy_fn=None, key_format=_DEFAULT_KEY_FORMAT,
+            abstraction_dir=None):
         session = cls({
             'session_id': session_id,
             'player_id': player_id,
             'human_net': 0.0,
         }, strategy_fn=strategy_fn, menu_mode=menu_mode,
-            max_raises_per_street=max_raises_per_street, hero_strategy_fn=hero_strategy_fn)
+            max_raises_per_street=max_raises_per_street, hero_strategy_fn=hero_strategy_fn,
+            key_format=key_format, abstraction_dir=abstraction_dir)
         session._deal_hand(hand_number=1, human_seat=0)
         return session
 
@@ -158,13 +187,15 @@ class GameSession:
     def from_dict(cls, data, strategy_fn=None,
                   menu_mode=_DEFAULT_MENU_MODE,
                   max_raises_per_street=_DEFAULT_MAX_RAISES_PER_STREET,
-                  hero_strategy_fn=None):
+                  hero_strategy_fn=None, key_format=_DEFAULT_KEY_FORMAT,
+                  abstraction_dir=None):
         # Deep-copy so the live session never aliases the stored dict's nested
         # lists/dicts (history, action_log, community, opp_range, ...). Without
         # this, in-place mutations would leak into the store before put() and a
         # mid-apply failure could corrupt the persisted state.
         return cls(copy.deepcopy(data), strategy_fn=strategy_fn, menu_mode=menu_mode,
-                   max_raises_per_street=max_raises_per_street, hero_strategy_fn=hero_strategy_fn)
+                   max_raises_per_street=max_raises_per_street, hero_strategy_fn=hero_strategy_fn,
+                   key_format=key_format, abstraction_dir=abstraction_dir)
 
     def to_dict(self):
         return self.data
@@ -195,6 +226,7 @@ class GameSession:
         d['p1_stack'] = float(STARTING_STACK - 2)
         d['status'] = 'in_hand'
         d['action_log'] = []
+        d['street_patterns'] = ['', '', '', '']
         d['bot_debug'] = []          # per-hand bot decision trace (debug overlay)
         d['result'] = None
         d['revealed_board'] = 0
@@ -236,6 +268,7 @@ class GameSession:
         # Turn/river-entry snapshots of both beliefs (frozen before that street's
         # betting) that the subgame solvers consume; filled when the street is dealt.
         d['river_entry_opp'] = None
+        d['river_chance_opp'] = None  # evaluation only: BEFORE the river is removed
         d['river_entry_bot'] = None
         d['turn_entry_opp'] = None
         d['turn_entry_bot'] = None
@@ -327,7 +360,48 @@ class GameSession:
         if (self.current_player() == d['human_seat']
                 and 'check' in actions and 'fold' not in actions):
             actions = actions + ['fold']
+        if self._at_preflop_cap():
+            actions = self._cap_node_actions(actions)
         return actions
+
+    # -- the preflop cap jam (capped_pj) ------------------------------------
+    # The blueprint trains with 3 aggressions per street; facing the 4-bet (the 3rd)
+    # a capped_pj player may fold, call or go all-in. Live play uncaps re-raises, so
+    # the engine offers sized 5-bets here instead. Map them onto the trained node:
+    # the bot plays exactly fold/call/allin, and any human 5-bet (sized, custom or a
+    # jam) is recorded as 'a' so the bot answers it from the trained facing-jam key.
+
+    def _at_preflop_cap(self):
+        """True when the player to act faces the preflop 4-bet (the trained cap)."""
+        d = self.data
+        hist = d['history']
+        if (not self._cap_jam or d['status'] != 'in_hand' or d['street'] != 0
+                or not hist or 'allin' in hist or not hist[-1].startswith(('bet_', 'raise_'))):
+            return False
+        return sum(1 for a in hist if a.startswith(('bet_', 'raise_'))) == _TRAINED_AGGRESSIONS
+
+    def _cap_jam_is_raise(self):
+        """True when an all-in here commits more than a call (the trained jam exists)."""
+        return self._action_cost('allin') > self._action_cost('call') + 1e-9
+
+    def _cap_node_actions(self, actions):
+        if self.current_player() != self.data['human_seat']:
+            # The bot plays the trained node exactly: no untrained sized 5-bets.
+            return (['fold', 'call', 'allin'] if self._cap_jam_is_raise()
+                    else ['fold', 'call'])
+        if 'allin' not in actions and self._cap_jam_is_raise():
+            actions = actions + ['allin']            # the human may always jam here
+        return actions
+
+    def _tags(self):
+        return history_tags(self.key_format, min(self.data['street'], 3),
+                            self.data['street_patterns'])
+
+    def _spr(self):
+        """The SPR bucket this street's keys carry (spr5 flop/turn), else None. The
+        street-start pot is d['starting_pot'] (bets fold into it at each new street)."""
+        d = self.data
+        return spr_bucket(self.key_format, min(d['street'], 3), d['starting_pot'])
 
     def _action_cost(self, action):
         d = self.data
@@ -435,7 +509,20 @@ class GameSession:
         snapped_action = action
         translated = None
         base_pattern = d['bet_pattern']
-        if custom:
+        # Any aggression at the preflop cap (capped_pj) is the trained 5-bet jam 'a'.
+        cap_jam = self._at_preflop_cap() and (
+            custom or action == 'allin' or action.startswith(('bet_', 'raise_')))
+        obs_legal = legal
+        if self._at_preflop_cap():
+            obs_legal = ['fold', 'call', 'allin'] if self._cap_jam_is_raise() else ['fold', 'call']
+        if cap_jam:
+            if custom:
+                action = self._validate_custom(action, legal)
+            elif action not in legal:
+                raise GameError(f"Illegal action {action!r}; legal: {legal}")
+            char = action_char('allin')
+            snapped_action = 'allin'
+        elif custom:
             action = self._validate_custom(action, legal)
             if action == 'allin':
                 # A custom raise-to that meets/exceeds the stack normalizes to an
@@ -451,16 +538,21 @@ class GameSession:
                 # edge prevents a near-shove from being mis-recorded as 'a' (BUG-016).
                 grid = self._node_grid(legal, include_allin=False)
                 if not grid:
-                    # Degenerate: NO sized bet/raise is legal (every tier clamped to
-                    # all-in -- ~<1 BB effective behind). There's no sized char to snap
-                    # to, and the custom is a near-shove with nothing else available, so
-                    # record it as all-in directly (honest: it commits ~everything).
+                    # NO sized bet/raise is legal: each tier is either below the
+                    # min-raise or costs more than the stack, so 'allin' is the only
+                    # aggressive grid action. This is not only the ~<1 BB case: facing a
+                    # big river bet, a raise can leave ~25% of the stack behind (BUG-036).
+                    # There's no sized char to snap to, so the key records the all-in
+                    # edge 'a' (the nearest trained action); the action log adds a
+                    # 'verb' so the UI still shows the real bet/raise.
                     char = action_char('allin')
                     snapped_action = 'allin'
                 else:
                     pot, to_call = self._current_pot(), (self._action_cost('call') if 'call' in legal else 0.0)
                     eff = translation.eff_fraction(self._action_cost(action), to_call, pot)
-                    translated = translation.translate_bet(eff, grid)
+                    translated = translation.translate_bet(
+                        eff, grid, zero_anchor=(d['street'] > 0 and to_call == 0
+                                                and os.environ.get('ALLIN_SUBMINIMUM_ANCHOR') == '1'))
                     char = translation.nearest_char(eff, grid)
                     snapped_action = self._grid_action_for_char(char, legal)
         elif action not in legal:
@@ -492,9 +584,11 @@ class GameSession:
             # snapping to the single nearest one: a more faithful range update + less confidence erosion.
             obs_blend = ([(ga, w) for c, w in translated
                           if (ga := self._grid_action_for_char(c, legal)) is not None]
-                         if translated else None)
+                         if translated and all(c is not None for c, _ in translated) else None)
             tracker.observe(self.strategy_fn, snapped_action, street, self._opp_position(),
-                            d['bet_pattern'], legal, board, blend=obs_blend)
+                            d['bet_pattern'], obs_legal, board, blend=obs_blend,
+                            spr=self._spr(), key_format=self.key_format,
+                            tags=self._tags())
             new_opp_range = tracker.to_dict()
         if (player != d['human_seat'] and self.hero_strategy_fn is not None
                 and d.get('bot_range') is not None):
@@ -515,8 +609,15 @@ class GameSession:
                 # self-belief must be modeled as such. (The pre-river tilt's tiny delta-capped
                 # deviation is not separately recorded -- exact per-hand recording awaits the E5
                 # range-vs-range solve, which produces per-hand probs natively.)
-                bt.observe(self.hero_strategy_fn, snapped_action, street, self._bot_position(),
-                           d['bet_pattern'], legal, board)
+                hero_model = self.hero_strategy_fn
+                pending = d.get('pending_translation')
+                if pending and hasattr(hero_model, 'translated'):
+                    original_model = hero_model
+                    def hero_model(key, legal):
+                        return original_model.translated(key, legal, pending['weights'])
+                bt.observe(hero_model, snapped_action, street, self._bot_position(),
+                           d['bet_pattern'], obs_legal, board, spr=self._spr(), key_format=self.key_format,
+                           tags=self._tags())
             new_bot_range = bt.to_dict()
 
         # From here on every mutation is on session.data and is infallible
@@ -527,6 +628,7 @@ class GameSession:
         if action == 'fold':
             d['folder_seat'] = player
         d['bet_pattern'] += char
+        d['street_patterns'][min(d['street'], 3)] = d['bet_pattern']
         if player == 0:
             d['p0_stack'] -= cost
         else:
@@ -535,12 +637,21 @@ class GameSession:
             d['opp_range'] = new_opp_range
         if new_bot_range is not None:
             d['bot_range'] = new_bot_range
-        d['action_log'].append({
+        entry = {
             'player': player,
             'street': _STREET_NAMES[min(d['street'], 3)],
-            'action': snapped_action if custom else action,
+            'action': (snapped_action if snapped_action not in ('check', 'call', 'fold')
+                       else action) if (custom or cap_jam) else action,
             'chips': round(cost, 2),
-        })
+        }
+        # The logged action is the GRID action (replay.py rebuilds pattern chars from it),
+        # so a sub-stack bet snapped to 'allin' (no sized tier legal, or the preflop cap
+        # jam) stays 'allin' there. 'verb' tells the UI what the player actually did,
+        # so it doesn't show "All-in" while chips remain behind (BUG-036).
+        behind = d['p0_stack'] if player == 0 else d['p1_stack']
+        if entry['action'] == 'allin' and behind > 1e-9:
+            entry['verb'] = 'bet' if (d['street'] > 0 and action.startswith('bet_')) else 'raise'
+        d['action_log'].append(entry)
 
         # An off-grid human bet leaves a blended response for the bot to consume
         # on its immediate next decision; any other action clears it.
@@ -559,7 +670,13 @@ class GameSession:
         if bounds is None:
             raise GameError("No custom bet/raise is legal here.")
         lo, hi = bounds
-        total = _custom_total(action)
+        try:
+            total = _custom_total(action)
+        except ValueError:
+            raise GameError(f"Malformed custom action {action!r}.")
+        # NaN/inf pass every bound check below and would corrupt the stacks.
+        if not math.isfinite(total):
+            raise GameError(f"Custom amount must be finite: {action!r}.")
         is_raise = action.startswith('raise_')
         if total >= hi:                       # whole stack -> all-in
             # A full-stack shove is always a legal raise when aggression is open
@@ -613,6 +730,11 @@ class GameSession:
         d['p1_invested'] = p1_inv + p1_this
         d['history'] = []
         d['bet_pattern'] = ''
+
+        # A chance control variate must use a range independent of the realized
+        # river. Keep this separate from the solver's post-removal entry range.
+        if d['street'] == 3:
+            d['river_chance_opp'] = d.get('opp_range')
 
         # Newly-dealt board cards are now impossible for either player to hold.
         # reveal() is model-free, so it runs regardless of strategy_fn.
@@ -690,7 +812,9 @@ class GameSession:
         starting = self.cards.get_bucket(cards, None)
         board = d['community'][:_BOARD_COUNT[street]]
         strength = self.cards.get_bucket(cards, board)
-        return make_info_set_key(street, position, starting, strength, pattern)
+        return make_info_set_key(street, position, starting, strength, pattern,
+                                 spr=self._spr(), key_format=self.key_format,
+                                 tags=self._tags())
 
     def bot_public_state(self):
         """State handed to BotStrategy.decide() for the player to act.
@@ -716,6 +840,16 @@ class GameSession:
             'seat': actor,                       # the acting (bot) seat, every street
             'hole_cards': d['p0_cards'] if actor == 0 else d['p1_cards'],
             'to_call': to_call,
+            # The SPR bucket of this street's keys (spr5 flop/turn; None otherwise), so a
+            # strategy that builds its own keys (the exploit tilt) matches info_set_key.
+            'spr': self._spr(),
+            'key_format': self.key_format,
+            'tags': self._tags(),
+            # The street-start pot and the hand's preflop actions (history resets each
+            # street): the context the V3.11 jam read looks up (SPR bucket, pot type).
+            'street_pot': d['starting_pot'],
+            'preflop_actions': [e['action'] for e in d['action_log']
+                                if e.get('street') == 'preflop'],
             'opp_range': self._load_range(),
             # Phase 6: opaque per-player exploitation payload ({chardist, delta}) when the
             # transport sets session.exploit; the game core just passes it through, the bot
@@ -748,14 +882,18 @@ class GameSession:
         # NOTE: INERT on the served path -- the turn solver is shelved/removed (river-only serving,
         # 2026-06-22). This turn-entry snapshot (d['turn_entry_*']) is kept wired only so a future
         # turn-solver revival (ROADMAP 5b, range-conditional CFV net) wouldn't need re-plumbing.
+        # It goes under its OWN keys: overwriting 'opp_range' with it made the turn guards
+        # (_facing_allin_guard, _facing_deep_raise_guard, the exploit tilt) judge a turn bet
+        # or jam against a belief that had not seen it, at its pre-bet confidence.
         if street == 2 and d.get('turn_entry_bot') is not None:
             state['botSeat'] = actor
             state['turnEntryPot'] = d['starting_pot']
             state['turnEntryStacks'] = (STARTING_STACK - d['p0_invested'],
                                         STARTING_STACK - d['p1_invested'])
-            state['hero_range'] = RangeTracker.from_dict(d['turn_entry_bot'], self.cards)
+            state['turnEntryHeroRange'] = RangeTracker.from_dict(d['turn_entry_bot'], self.cards)
             if d.get('turn_entry_opp') is not None:
-                state['opp_range'] = RangeTracker.from_dict(d['turn_entry_opp'], self.cards)
+                state['turnEntryOppRange'] = RangeTracker.from_dict(d['turn_entry_opp'],
+                                                                    self.cards)
             state['turnPath'] = self._turn_path_specs()
 
         # If the opponent just made an off-grid bet, hand the bot the bracketing
@@ -766,7 +904,7 @@ class GameSession:
         pend = d.get('pending_translation')
         if pend:
             state['translation'] = [
-                (self.info_set_key(actor, pattern=pend['base_pattern'] + c), w)
+                (None if c is None else self.info_set_key(actor, pattern=pend['base_pattern'] + c), w)
                 for c, w in pend['weights']]
         return state
 
@@ -789,7 +927,7 @@ class GameSession:
     # Redacted view for the frontend
     # ------------------------------------------------------------------
 
-    def public_view(self):
+    def public_view(self, debug=False):
         d = self.data
         human, bot = d['human_seat'], 1 - d['human_seat']
         hand_over = d['status'] == 'hand_over'
@@ -851,6 +989,7 @@ class GameSession:
             'street': e['street'],
             'action': e['action'],
             'chips': e['chips'],
+            **({'verb': e['verb']} if 'verb' in e else {}),
         } for e in d['action_log']]
 
         return {
@@ -895,12 +1034,12 @@ class GameSession:
             'customBounds': custom_bounds,
             'actionLog': action_log,
             'result': d['result'],
-            # The bot's belief about the human's hand (confidence + top hands).
-            # Safe to show: it's a guess about the human's OWN cards and never
-            # reveals the bot's cards. None when tracking is disabled. Kept after
-            # the hand ends so the player can still see the FINAL read/confidence
-            # (the tracker holds its last state until the next hand is dealt).
-            'botRead': self.opponent_read(6),
+            # The private tracker removes the bot's hole cards, so even grouped it
+            # reveals the bot's blockers (BUG-037). Show it once the hand is over
+            # (botCards are revealed then) or with the debug overlay, whose botDebug
+            # trace already exposes the bot's hand bucket mid-hand. The read is
+            # only displayed behind the frontend's Debug toggle.
+            **({'botRead': self.opponent_read(6)} if hand_over or debug else {}),
             # Per-decision bot trace for the optional debug overlay: the info-set
             # key the blueprint was queried with, its strategy there, and (river
             # solver only) the subgame-solve diagnostics. SPOILER: the info-set key

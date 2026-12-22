@@ -10,6 +10,315 @@ wasn't caught earlier, retrain impact, and lessons. Append new bugs at the top.
 
 ---
 
+## BUG-045 — Training-sized bucket caches would push two Micro workers past 1 GB
+
+- **Date:** 2026-12-17 · **Area:** serving memory (`card_abstractions.py`, `postflop_v2.py`,
+  `Dockerfile`) · **Severity:** high for the Micro · **Status:** fixed on rust-core; prod v2
+  carries the same defaults
+- **Symptom:** the corrected step G soak (release image, `--cpus .25 --memory 1g`, two
+  workers x four threads, DynamoDB Local, four concurrent players + returning players +
+  Explorer river solves) grew the container from 540 to 781 MB in 26 minutes, ~9 MB/min,
+  with no plateau. Both workers grew alike.
+- **Root cause:** `CardAbstraction._bucket_cache` (hand, board) -> bucket and
+  `PostflopV2._river_cache` are capped at 500k entries each, sized for training. A long-lived
+  serving worker reaches them: every board adds ~1,100 entries (the tracker and tilt bucket
+  every hand), ~240 bytes each, so ~117 MB + ~100 MB per worker before the clear. Two
+  workers' ceilings exceed 1 GB. The earlier single-player 150-hand probes never got close.
+  Found with a tracemalloc diff over 120 in-process hands.
+- **Fix:** both caps read `ALLIN_BUCKET_CACHE_ENTRIES` / `ALLIN_RIVER_BUCKET_ENTRIES`
+  (default 500k, training unchanged); the image sets 20k (~5 MB each). Boards rarely repeat
+  across hands, and the range tracker keeps its own per-board maps (128 boards) for hands in
+  play. The same soak then plateaued at ~600-615 MB. Tests pass with 2k-entry caps.
+  Follow-up (Codex review, 2026-12-18): the deploy merges the old Lightsail environment, so a
+  stale larger value there would beat the image default. The deploy now pins both caps (and
+  `ALLIN_RIVER_CACHE_BOARDS`) at 20k, healthz reports them as `bucketCaches`, and
+  `check_v3_health.py` fails the deploy if any is missing or above 20k.
+- **Lesson:** a cap is not a budget. Size every cache for the box it runs on, and soak with
+  several players long enough to reach the caps.
+
+## BUG-044 — Frontend review on the dev server: stranded expired games and display slips
+
+- **Date:** 2026-12-17 · **Area:** frontend (`AiGame.jsx`, `EvCounter.jsx`) + Explorer API ·
+  **Severity:** medium (1), low (2-5) · **Status:** fixed on rust-core
+- **1. Expired game stranded the player.** BUG-040 expires a saved hand when the serving
+  policy changes. The next click 404'd, the automatic re-sync 404'd too, and the page sat
+  on an error whose Reconnect button could never succeed until a manual reload. Now a 404
+  during play (or on Reconnect) starts a fresh game and says the unfinished hand was not
+  counted. Checked live by restarting the dev API mid-hand.
+- **2. The 2x overbet button read `bet_overbet2`.** The capped menus (v2 `capped`, v3
+  `capped_pj`) offer it; the button table had no label or order for it. Likely visible on
+  prod v2 as well. Now "Overbet 2x" / "Raise overbet 2x", ordered after the 1.5x overbet.
+- **3. "-0 BB" and half-BB rounding.** The +EV card showed "-0 BB" with no hands (botNet =
+  -0), and whole-BB rounding showed a -2.5 BB total as "-2 BB" beside "-2.50 BB/hand" (your
+  +2.5 as "+3"). Totals now round first, then sign, to one decimal.
+- **4. Explorer line ending on the other player.** "In position" + "open to 2 BB" looked up
+  the opener's own key and said "Not in the blueprint". It now says the line ends on the
+  other player's turn (v3 replay path).
+- **5. Follow-ups to the review fixes.** BUG-040's namespace no longer includes the build
+  commit (any deploy expired every hand); it is the blueprint hash + play settings, with a
+  manual `SESSION_SCHEMA` bump for code changes that break resumption. BUG-037's mid-hand
+  read now ships with the debug overlay (whose trace already reveals the bot's bucket); the
+  panel only ever showed behind the Debug toggle, so players lose nothing.
+- **Noted, not changed:** the welcome popup still says the bot learned from "~25 M hands"
+  (stale for v2 and v3; copy is the owner's call).
+
+## BUG-043 — Release validation could certify the wrong bot and non-standalone DB
+
+- **Date:** 2026-12-17 · **Area:** release/CI/container · **Severity:** high ·
+  **Status:** local tooling/wiring fixed; publication/resource/approval gates remain
+- **Symptom/root cause:** the workflow fetched only v2 assets and checked commit SHA;
+  Docker normalized only `blueprint_final.db`, while selected D was WAL-mode. A mounted
+  one-worker probe bypassed clean-image and two-worker constraints. New v3 integration
+  tests silently skipped when a development-only snapshot path was absent.
+- **Fix:** pinned allowlisted aggregate-only bundle, read-only D backup normalized to
+  DELETE mode, actual selected DB/non-root checks, explicit stack health contract,
+  mandatory v3 tests/native/fresh parity, and manual exact-image/resource-gated deploy.
+  Unwired model publication fails closed. Real local 530.87 MiB bundle verifies;
+  ten small release/health/gate regressions pass. No upload/deploy was performed.
+- **Why missed / lesson:** testing mounted development inputs does not validate a
+  fresh release artifact or the identity of the served policy. No retrain required.
+
+## BUG-042 — Layer evaluation altered structural jams and conditioned chance controls
+
+- **Date:** 2026-12-17 · **Area:** offline evaluation · **Severity:** medium ·
+  **Status:** code fixed; corrected matches still required
+- **Walkthrough/root cause:** Step F saw live sized raises and incorrectly capped a
+  trained four-bet-response jam from 0.8 to 0.0023. Separately, c2 used a range after
+  removing the realized river, then held it fixed over hypothetical rivers; an
+  exhaustive 44-river fixture showed a nonzero expected correction. Step F also
+  used 200/untimed solves instead of serving's 275/24 seconds.
+- **Fix:** share a state-aware voluntary-jam cap with H2H; preserve a separate range
+  before river removal for evaluation; mark live records and skip unmarked c2.
+  Solver snapshots remain conditioned. Match serving defaults, make untimed mode
+  explicit, fingerprint inputs/settings and reject drift. Ten new regressions plus
+  thirty related checks pass. Existing raw/c3-only layer verdicts survive; stored
+  old c2 cannot be reconstructed from summary arrays and the corrected policy needs
+  new games. No blueprint retrain is needed.
+- **Lesson:** chance baselines must precede the chance outcome, and live/trained legal
+  menus cannot be distinguished by the presence of a sized button.
+
+## BUG-041 — v3 Explorer built a different key and loaded an unused v2 table
+
+- **Date:** 2026-12-17 · **Area:** Explorer/API · **Severity:** medium · **Status:** fixed locally
+- **Walkthrough:** preflop raises 2.5/8/20/45 BB replay as cap-jam `mlma`, but the
+  separate builder used `mlmm`; a 100 BB open could be queried as a 5 BB `x` open.
+  V3 also allocated the legacy adapter/root turn table before overwriting its buckets.
+- **Fix:** use the replay session's authoritative pattern/pending translation and
+  shared served buckets. V3 never constructs the legacy adapter. Regression covers
+  45/45.5 BB cap jams, full-stack opens/bets, off-grid/synthetic translation and the
+  absence of root allocation. Strict CI accepts the actual release DB path.
+- **Why missed / lesson:** prior tests exercised ordinary lines and gameplay-only
+  memory probes. Use the same normalized state as live play. No retrain required.
+
+## BUG-040 — Rolling upgrades and rollback could reinterpret persisted hands
+
+- **Date:** 2026-12-17 · **Area:** API/session persistence · **Severity:** medium · **Status:** fixed locally
+- **Root cause:** session rows had no serving identity; every worker restored raw
+  state under its current card/key/menu settings. A v2 flop hand was accepted as
+  spr5a/capped_pj with old beliefs. Older sweepers also scan all active table rows.
+- **Fix:** content/configuration/revision-specific storage and lock keys, plus an
+  outer envelope containing no legacy player/status/deadline fields. Both newer
+  loaders and older request handlers/sweepers reject or skip incompatible rows.
+  Missing/malformed request IDs are checked before namespaced locking (400, not 500).
+- **Impact/tests:** cutover or rollback expires incompatible virtual hands without
+  scoring/forfeit. Existing player/recap totals are untouched. Tests cover legacy,
+  rollback, sweep/lock isolation, configuration/content changes and actual API 404/
+  400 behavior. Browser reload follows its existing expired-session restart path.
+- **Lesson:** a generic serializer is not a deployment migration strategy. No retrain.
+
+## BUG-039 — Per-player estimate cache caps multiplied beyond Micro memory
+
+- **Date:** 2026-12-17 · **Area:** model lookup cache · **Severity:** high · **Status:** fixed locally
+- **Root cause/walkthrough:** 20k estimates per closure times up to 2k cached recent
+  player fits. Measurement was about 330 bytes/estimate: just 500 fits x 2k estimates
+  added about 315 MiB/worker, far beyond the single-player probe's extrapolation.
+- **Fix:** one thread-safe byte-accounted LRU covers priors and every fitted-player
+  estimate, default 16 MiB/process (`ALLIN_LOOKUP_CACHE_BYTES`). Unique owner tokens
+  isolate immutable fits; weak references avoid retaining DB handles. Oversized
+  entries are computed without retention. Refit/eviction/concurrency/fan-out and
+  uncached-value parity regressions pass. Health exposes the configured budget only.
+- **Limits/lesson:** this budget is not total RSS; models, other caches, allocators
+  and concurrent solvers still require a production-shaped soak. No retrain.
+
+## BUG-038 — Trusted reads bypassed auto's advertised safety comparison
+
+- **Date:** 2026-12-17 · **Area:** river solving · **Severity:** high · **Status:** fixed locally; new policy gates pending
+- **Walkthrough:** on the existing `S8 H7 D4 CK SA` fixture, bot `HQ DQ`, pot 40,
+  stacks 50, a confidently wrong range returned `auto_exploit_trusted`. With actual
+  Python/A/275/24 settings the villain's projected-tree BR was 16.113684 chips versus
+  13.516050 against D. The safety battery explicitly bypassed this confidence shortcut.
+- **Fix:** check every auto exploit candidate and actual finite gadget iterate;
+  replace 5% slack with numerical tolerance. Failed/expired gadgets return the
+  read-only projected D reference, with explicit clamp reason and no convergence
+  claim. Use a monotonic remaining budget; do not start a gadget after expiry.
+- **Tests/limits:** 29 safety checks cover actual Python/native serving, confident
+  wrong reads, finite-iteration failure and deadline dispatch. The reference is the
+  fixed projected tree/reach model, not full-game certification. Indivisible BR/
+  projection work prevents a hard HTTP deadline. Old strength/latency results must
+  be revalidated for corrected auto. No blueprint retrain; runtime policy changed.
+
+## BUG-037 — Mid-hand botRead disclosed private-card blocker information
+
+- **Date:** 2026-12-17 · **Area:** public game responses · **Severity:** high · **Status:** fixed locally; pre-existing on main
+- **Root cause/walkthrough:** the tracker excludes the bot's cards. Grouping its
+  human-hand probabilities by ranks/suits still changes the displayed top hands
+  when only hidden bot cards change. Debug redaction removed `botDebug` but kept
+  this separate read; `botCards=null` did not prevent the inference.
+- **Fix:** omit `botRead` during in-hand play unless the debug overlay is on (see BUG-044).
+  Retain the final read only after the hand ends and bot cards are revealed.
+  Internal beliefs/solver inputs are untouched. Tests compare full debug-off
+  responses for three private hands, both seats and all streets, and check next-
+  hand reset/private-state preservation. Forty-two related checks passed initially.
+- **Lesson:** derived private distributions also carry hidden information. No retrain.
+
+## BUG-036 — A sub-stack custom raise was shown as "All-in"
+
+- **Date:** 2026-12-16 · **Area:** live game display (`src/game/game_session.py`
+  action log, `frontend/src/pages/AiGame.jsx`) · **Severity:** low (display only; play
+  and stored data were as designed) · **Status:** fixed on branch rust-core; live (main)
+  still shows it until the v3 deploy or a cherry-pick
+- **Summary:** facing a 29.7 BB river bet with 85.2 BB behind, a custom raise to 62 BB
+  (23.2 BB left) was labelled "All-in 62 BB" in the action log and the seat pill.
+- **Root cause:** no sized raise was legal there (the smallest tier was below the
+  min-raise, the rest cost more than the stack), so `apply_action` snapped the custom
+  raise to the only aggressive grid action, `allin`, and wrote that to the action log.
+  The log stores the grid action on purpose, since `exploitation/replay.py` rebuilds
+  pattern chars from it, and the UI printed its verb. The code comment claimed this path
+  only happens with ~<1 BB behind; it can leave about a quarter of the stack. The preflop
+  cap jam (`capped_pj`) snaps a sub-stack custom 5-bet the same way.
+- **Fix:** the logged action stays `allin` (the key and replay are unchanged), but when
+  the player still has chips behind the entry gets `verb: 'raise'|'bet'`; the public
+  view passes it through and the UI shows "Raise 62 BB" with the raise colour. The
+  comment was corrected. Test: `test_substack_raise_snapped_to_allin_keeps_its_verb`
+  (fails on the old code).
+- **Not changed:** the bot still keys that raise as the all-in edge `a`, the nearest
+  trained action, so it answers it like a near-jam (fold or call). With ~0.2 SPR left
+  that is close to right, but the bot cannot re-raise the last chips.
+- **Lesson:** a field used both as training data and as display text will drift; give
+  the display its own field.
+
+## BUG-035 — `train_dbr.py --workers 1` would rescale D's regrets with the wrong clock
+
+- **Date:** 2026-11-25 · **Area:** DBR training (`scripts/train_dbr.py`, Rust native
+  binding) · **Severity:** high if used (silently re-creates BUG-034); no recorded run
+  used it · **Status:** fixed on rust-core (2026-11-25; serial DBR entry points reject the call)
+- **Summary:** with `--workers 1` the driver routed to `train_single`, whose discount
+  clock counts iterations. D's regret-visit counters count merge rounds (parallel
+  training). Mixing the two clocks would discount D's retained regrets as if D were
+  barely trained.
+- **Walkthrough:** at a common SB root D has 66,720 merge-round visits; a single-worker
+  fork at 12M iterations would discount by about `(66,720 / 12M)^1.5 ≈ 0.002`, so D's
+  warm start is mostly lost, as in BUG-034.
+- **Fix:** DBR training requires `--workers` ≥ 2; guarded in `train_dbr.py` and in the
+  native binding.
+- **Lesson:** a warm start is only as good as the clock that discounts it; any code path
+  that resumes or forks a table must use the same clock the table was trained under.
+
+## BUG-034 — DBR fork reset regret-visit counters, discarding D's warm start
+
+- **Date:** 2026-11-21 (found in review; fixed 2026-11-22) · **Area:** DBR fork
+  (`core-rs` fork path, `scripts/train_dbr.py`) · **Severity:** high (the 2026-11-21
+  48M pilots trained from an effectively cold regret table) · **Status:** fixed in
+  `8c44604`
+- **Summary:** the fork kept D's regret values but set `visit_count=0`. `merge_round`'s
+  Linear-CFR discount `((t-1)/t)^1.5` uses that counter, so the decay restarted and
+  wiped out D's retained regrets.
+- **Walkthrough:** at common SB roots D has 66,720 regret visits. After 3,000 merge rounds
+  of the 48M fork, the retained coefficient is `3000^-1.5 ≈ 6e-6`. Keeping D's counter
+  gives `(66,720 / 69,720)^1.5 ≈ 0.936`.
+- **Symptom:** the P_max=0 control (no model, so it should stay close to D) drifted
+  TV 0.29 preflop / 0.23 postflop from D's average (plan breakdown: 0.396 SB roots,
+  0.304 other preflop, 0.233 postflop), further than D's own 100M snapshot (0.20 / 0.16).
+- **Fix:** keep the regret-visit counters; reset only the averages, their counters,
+  the last-seen iteration markers and EV counters. Recipe stamped
+  `preserve_regret_clock_v2`; old pairs stay readable as `reset_all_clocks_v1`. A Rust
+  regression runs the real merge path. Corrected control TV from D: 0.13 / 0.07 / 0.09
+  (SB roots / other preflop / postflop).
+- **Why missed:** the design said "fresh averages" and the counters looked like
+  bookkeeping; the 48M pilots passed every functional check (resume, API, integrity).
+- **Lesson:** a warm-start fork must keep the clock that discounts what it keeps; check a
+  P_max=0 control's distance from its base before reading any biased fork.
+
+## BUG-033 — The offline exploit scoreboard played v2 keys against a v3 blueprint
+
+- **Date:** 2026-11-20 · **Area:** evaluation (`scripts/measure_exploit.py`) ·
+  **Severity:** medium (an invalid result was recorded) · **Status:** fixed; rerun pending
+- **Summary:** the scoreboard built its `GameSession`s with only `menu_mode`, so every
+  session used the default key format (v2) and the root card abstraction, whatever
+  blueprint it was given.
+- **Symptom:** the step 6 run on D (`spr5a`) and C300 (`spr5`) reported "no tilt gain"
+  on both. On D, only 25% of decisions (preflop) hit trained keys; every postflop lookup
+  missed, so the bot and the simulated human both played fallbacks there.
+- **Fix:** build sessions with `**session_kwargs(db)` (menu, key format, abstraction
+  dir), as the API and `eval_facing_jams.py` already do. After the fix: 100% trained.
+- **Why missed:** the script predates v3 keys; it ran without error and its docstring
+  expects ~0, so a meaningless ~0 looked plausible. Found by an external review.
+- **Same review, same class:** `scripts/analyze_key_coverage.py` read the betting
+  pattern as the 6th key token, which on `spr5`/`spr5a` keys is the SPR token (`r2`):
+  distinct situations merged even in its "full" grouping and the "facing" action was
+  wrong, so v3 data looked less sparse than it is. Fixed: the pattern is the last token
+  and the SPR/history tokens are kept as context. It also crashed on any dir holding
+  `model_built_*.json` (no `counts`; now skipped) and now labels players P1–P4 by
+  volume, never by handle. Diagnostic only; no reported result
+  used it. The other key splitters were checked: `opponent_model._levels` already takes
+  the last token, and the rest only read 4-token preflop keys, the same in every format.
+- **Lesson:** any reader of a blueprint takes `session_kwargs(db)`, never a single
+  field; parse keys from both ends (pattern = last token), never by fixed position; a
+  trained-key hit rate is a cheap sanity line for any evaluation script.
+
+## BUG-032 — A raw `bet_custom_nan` action corrupted a session's stacks
+
+- **Date:** 2026-11-20 · **Area:** game core (`GameSession._validate_custom`) ·
+  **Severity:** medium (pre-existing; one session's state, via a hand-crafted request)
+  · **Status:** fixed
+- **Summary:** the API rejects a non-finite `amountBb`, but `/api/game/action` also
+  accepts a raw custom action string. `bet_custom_nan` parsed to NaN, which passes both
+  bound checks (`NaN >= hi` and `NaN < lo` are both false), was applied, and persisted a
+  NaN stack. `bet_custom_x` raised an uncaught `ValueError` (a 500).
+- **Fix:** `_validate_custom` parses the amount itself and raises `GameError` (a 400)
+  for a malformed or non-finite amount, so every caller is covered, not just the
+  `amountBb` path. Test: `test_custom_betting.py::test_malformed_custom_rejected` (fails
+  on the old code).
+- **Lesson:** validate at the layer that applies the value, not only at one entry point;
+  NaN slips past every `<`/`>=` guard. Found by an external review.
+
+## BUG-031 — The evaluation harness measured a different game from the one the bots were trained on
+
+| | |
+|---|---|
+| **Date** | 2026-11-11 |
+| **Area** | Evaluation (`src/evaluation/match.py`, `lbr.py`, `aivat.py`, `best_response.py`) |
+| **Severity** | High for decisions (the V3.5 head-to-head, human-model and LBR numbers were unreliable) · **Status** | Fixed on branch rust-core (07f73ad, 1c1bd4e and the follow-up commit) |
+
+**Summary.** Three reviews of the V3.5 evaluation found that the harness kept its own
+copies of the betting rules, and they had drifted from `PokerGame`:
+- `match.py` never turned a sized bet the stack can't cover into the engine's single
+  all-in, and skipped the min-bet / min-raise filters (v2 bet 1 chip into limped pots,
+  putting the other bot on keys its engine can't produce).
+- LBR's model of the bot raised by `to_call + mult × pot_after_call` on top of the chips
+  it already had in (the engine subtracts them), had no min-raise rule, translated on
+  the nominal grid at re-raises, and its exploiter jammed into faced-jam nodes the
+  blueprint never trained, pricing them as folds while the simulated bot coin-flipped:
+  every LBR value came out negative.
+- AIVAT replayed an spr5 opponent's range with v2-format keys.
+- BR's gain attribution was not weighted by the hero's reach, so the per-street split
+  did not add up to the exploitability.
+- Neither match.py nor LBR re-routed a blueprint's untakeable all-in mass the way the
+  served bot does (`route_dropped_allin`).
+
+**Why it wasn't caught.** The sizing-consistency test compared match.py's formula with
+itself rather than with the engine, and like ~115 other tests it used a `check()`
+helper that only printed FAIL — pytest passed even when every check failed.
+
+**Fix.** Matches run on each player's own `PokerGame` state machine; LBR's legal sets
+and sizes are fuzz-tested against `state_legal_actions` / `state_action_cost`
+(`tests/test_lbr_engine_mirror.py`); every `check()` helper also asserts.
+
+**Lessons.** Never hand-copy the engine's rules into a harness: drive the engine, or
+fuzz the copy against it. A test helper that doesn't raise isn't a test.
+
+---
+
 ## BUG-030 — Prod API latency incident (20 timeouts / 8h30m) was undiagnosable: the container log carried no request durations and dropped stderr entirely
 
 | | |
@@ -100,7 +409,40 @@ wasn't caught earlier, retrain impact, and lessons. Append new bugs at the top.
 |---|---|
 | **Date** | 2026-06-22 |
 | **Area** | Abstraction (`cfr/keys.make_info_set_key` postflop key + equity-vs-uniform postflop buckets) |
-| **Severity** | Medium (real EV leak in big pots) · **Status** | Open — abstraction limit; fix = SPR buckets (ROADMAP item 8) |
+| **Severity** | Medium (real EV leak in big pots) · **Status** | Partly fixed on branch rust-core — the preflop 5-bet jam (`capped_pj`) is built and trained (V3.4); the replay (`scripts/bug027_replay.py`, V3.5) shows 4-bet pots polarised and J9 reaching the spot 2–6× less often, but the call is still +EV against the blueprint's own shove range. The remaining gap (humans shove narrower than equilibrium) is for the exploitation layer. Servable since V3.6 (not deployed). |
+
+> **Update 2026-11-15 (V3.11) — on the logged data, the call was right.** Of 92 logged
+> human flop jams the bot faced, calling was +EV in 75; human 4-bet-pot flop jams are wide
+> (28% from the top 20% of hands). The pooled jam read calls J9 here (equity ~0.65 vs 0.39
+> needed) and beats the current guard out of sample. The lost hand was a human who had it.
+> See V3_BLUEPRINT_PLAN.md "V3.11 — done".
+>
+> **Update 2026-11-09 — the root cause below is wrong; SPR buckets do NOT fix this.** Three
+> checks on branch rust-core:
+> - **No code bug.** The live bot, the Python trainer, the Rust trainer and an exhaustive
+>   recompute all give bucket 25. On Q♠9♣3♣, bucket 25 is a clean second-pair bucket (A9–98,
+>   JJ/TT, Q2), below weak top pair (26), AQ/KK/AA (27), two pair (28) and sets (29).
+> - **Not under-training.** The node is visited at the 95th percentile of flop keys, the
+>   call has been stable at 0.97–0.99 from 10M to 200M iterations, and fold regret is ~0.
+> - **The call is correct inside the trained game.** J9 has 63–66% equity against the
+>   blueprint villain's lead-shove range, so calling gains about +100 chips over folding.
+>   That range is 51–57% no-pair hands and 5–8% top pair; AA/KK/QQ/AQ mostly check.
+> - **Why that range is so wide: the trained preflop tree has no 5-bet.** The cap is
+>   open → 3-bet → 4-bet, and facing a 4-bet the only legal actions are `['fold', 'call']`
+>   in both menus. So 4-bets carry bluffs (J9s), the 3-bettor calls 4-bets with JTo 84%,
+>   KTo 85% and AA 98%, and 4-bet-pot flops start with wide, weak ranges.
+> - **Against a realistic human range the call loses.** Against Qx, sets and club draws, J9
+>   has ~20% equity and calling loses ~74 chips.
+> - **SPR doesn't change the key.** Under the capped menu, a flop lead becomes all-in only at
+>   SPR ≤ 2, so v2's `_a` key was already a low-SPR key. The spr5 blueprint's `r0_a` key
+>   still calls 98–99%.
+> - **Side findings.** v2's flop keys pool all SPRs, so the opponent model reads a ~6% shove
+>   frequency where the spr5 keys give ~25%. The flop table is baked from only 200 of 1,176
+>   runouts, which puts ~20% of hands in a different bucket than an exhaustive bake would.
+>
+> **Fix:** add a jam-or-fold option at the preflop raise cap, plus SPR keys and an exhaustive
+> flop bake (see the v3 plan). Scripts and outputs are in that session's scratchpad
+> (`bug027/{range_ev,buckets,convergence}`).
 
 **Summary.** In a 100BB **4-bet pot**, the bot held 9♥J♥ on a Q♠9♣3♣ flop (2nd pair) and **called a 75BB all-in 98%** (blueprint `call 98% / fold 2%`), stacking off ~75BB with ~15-20% equity. Vivid instance of the postflop key being blind to pot history / SPR.
 
