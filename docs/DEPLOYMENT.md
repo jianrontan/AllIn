@@ -1,8 +1,8 @@
 # Deployment
 
 > **STATUS: ✅ SHIPPED. Live at https://allin.jianrontan.com since v1.0.0; bot v3 from the
-> December 2026 deploy.** CI/CD runs on GitHub Actions: a push or PR validates, and a
-> deploy is a manual, approved "Run workflow" on `main`. The full operational + historical
+> December 2026 deploy.** CI/CD runs on GitHub Actions: pull requests run the checks,
+> and a deploy is a manual, approved "Run workflow" on `main`. The full operational + historical
 > reference is split across the three docs below.
 
 This page is an index. Pick the doc that matches what you're trying to do.
@@ -18,16 +18,15 @@ This page is an index. Pick the doc that matches what you're trying to do.
 ## At-a-glance — what's deployed
 
 - **Frontend** — Cloudflare Pages serves the React/Vite SPA at
-  `allin.jianrontan.com`. CI/CD: `.github/workflows/frontend-deploy.yml` lints and
-  builds on every push/PR, and publishes with `wrangler pages deploy` only on a manual,
-  approved dispatch of main's newest commit. A backend deploy publishes it too. Roll back from the Cloudflare Pages dashboard.
+  `allin.jianrontan.com`. CI/CD: `frontend-checks.yml` lints and builds on
+  pull requests. The manual, approved Deploy workflow publishes it with `wrangler pages
+  deploy` after the backend; `frontend-deploy.yml` publishes the site alone. Roll back from the Cloudflare Pages dashboard.
 - **Backend** — Flask + gunicorn in a Docker container on AWS Lightsail
   Containers (Micro, 1 node, `ap-southeast-1`), reachable at
   `api-allin.jianrontan.com` behind Cloudflare's edge (TLS, WAF rate limit on
-  `/api/strategy/river-solve`). CI/CD: `.github/workflows/backend-deploy.yml`
-  builds + tests inside the Dockerfile's test stages and health-checks the `prod`
-  image on every push/PR; a manual, approved, resource-gated dispatch pushes that
-  image to ECR, writes the v3 serving env and rolls a new Lightsail deployment, then
+  `/api/strategy/river-solve`). CI/CD: `backend-checks.yml` builds + tests
+  inside the Dockerfile's test stages and health-checks the `prod` image on pull
+  requests; `backend-deploy.yml` (manual, approved, resource-gated) pushes that image to ECR, writes the v3 serving env and rolls a new Lightsail deployment, then
   publishes the frontend on the same approval.
 - **Persistent state** — DynamoDB with PITR on all four tables (`allin-sessions`
   with TTL, `allin-players`, `allin-global`, `allin-hands`).

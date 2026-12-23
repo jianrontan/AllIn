@@ -1,29 +1,10 @@
-# Ordinary pushes validate only. Production mutation needs a deliberate manual
-# dispatch from main, deploy=true, and the production environment's approval rules.
-# One deploy run ships both halves on one approval: the backend, then the frontend.
-# frontend-deploy.yml stays for site-only changes (minutes, no server restart).
-name: Validate and deploy (backend + frontend)
+# Ships the backend, then the site, to production on one approval. Manual only: it starts
+# from "Run workflow" on main and waits for the production environment's approval.
+# Everything is checked first; the image and site that passed are the ones that ship.
+# "Deploy site only" (frontend-deploy.yml) is the quick route when only the site changed.
+name: Deploy
 on:
-  push:
-    branches: [main]
-    paths: [backend/**, Dockerfile, .dockerignore, docker-entrypoint.sh, .github/workflows/backend-deploy.yml, .github/scripts/**]
-  pull_request:
-    paths: [backend/**, Dockerfile, .dockerignore, docker-entrypoint.sh, .github/workflows/backend-deploy.yml, .github/scripts/**]
   workflow_dispatch:
-    inputs:
-      deploy:
-        description: Deploy backend, then frontend, to production (one approval)
-        type: boolean
-        default: false
-      full_tests:
-        description: Include slow property checks
-        type: boolean
-        default: false
-  workflow_call:
-    inputs:
-      full_tests:
-        type: boolean
-        default: false
 permissions:
   contents: read
 env:
@@ -31,161 +12,23 @@ env:
   ECR_REGISTRY: 361611338374.dkr.ecr.ap-southeast-1.amazonaws.com
   ECR_REPO: allin
   LIGHTSAIL_SERVICE: allin
-  ALLIN_V3_MANIFEST_SHA256: ${{ vars.ALLIN_V3_MANIFEST_SHA256 }}
 jobs:
-  validate:
-    permissions:
-      contents: read
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    outputs:
-      manifest_sha256: ${{ steps.release.outputs.pin }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0    # the load-test gate compares with the last load-tested commit
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      # A deploy run stops here, before the long checks; other runs only say what a deploy would need.
-      - name: Say whether deploying this needs a new load test
-        env:
-          RESOURCE_COMMIT: ${{ vars.ALLIN_V3_RESOURCE_GATE_COMMIT }}
-          RESOURCE_MANIFEST: ${{ vars.ALLIN_V3_RESOURCE_GATE_MANIFEST_SHA256 }}
-          REVIEWED_MANIFEST: ${{ env.ALLIN_V3_MANIFEST_SHA256 }}
-          DEPLOYING: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy == true }}
-        run: |
-          if [ "$DEPLOYING" = true ]; then python .github/scripts/load_test_gate.py
-          else python .github/scripts/load_test_gate.py --report; fi
-      - name: Install release verification dependencies
-        run: python -m pip install numpy==1.26.4 phevaluator==0.5.3.1 pytest
-      # The image omits .github, so the workflow-contract tests run here on the runner.
-      - name: Check the deploy workflow contracts
-        working-directory: backend/bot
-        run: python -m pytest tests/test_v3_release.py -q -k 'workflow_requires or frontend_promotion or full_deploy or load_test_gate'
-      - name: Fetch and verify reviewed assets-v3
-        id: release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          bash .github/scripts/fetch-v3-assets.sh
-          echo "pin=$ALLIN_V3_MANIFEST_SHA256" >> "$GITHUB_OUTPUT"
-      # Existing legacy unit fixtures remain useful; they do not substitute for
-      # required v3 integration checks or the actual prod-image smoke below.
-      - name: Fetch legacy test fixtures
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p /tmp/legacy-assets backend/bot/analysis/abstractions backend/bot/analysis/blueprints
-          gh release download assets-v2 -p postflop_table_flop.npz -p postflop_table_turn.npz -p blueprint_final_v2.db -p model_population.json -D /tmp/legacy-assets
-          mv /tmp/legacy-assets/postflop_table_*.npz backend/bot/analysis/abstractions/
-          mv /tmp/legacy-assets/blueprint_final_v2.db backend/bot/analysis/blueprints/
-          mv /tmp/legacy-assets/model_population.json backend/bot/analysis/opponent_models/
-      - uses: docker/setup-buildx-action@v3
-      - name: Run native Rust unit tests with locked compiler/dependencies
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          target: native-tests
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: Build test image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          target: test
-          load: true
-          tags: allin:test
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: Run backend checks, requiring v3 Explorer integration
-        env:
-          FULL_TESTS: ${{ inputs.full_tests }}
-        run: |
-          if [ "$FULL_TESTS" = true ]; then marker=''; else marker='not slow'; fi
-          docker run --rm -e ALLIN_SESSION_STORE=memory -e ALLIN_STORE_BACKEND=memory \
-            -e ALLIN_BLUEPRINT_DB=/app/backend/bot/analysis/blueprints/blueprint_final_v2.db \
-            -e ALLIN_TEST_V3_DB=/app/backend/bot/analysis/blueprints/blueprint_final_v3.db \
-            -e ALLIN_REQUIRE_V3_TESTS=1 -w /app/backend/bot --entrypoint python allin:test \
-            -m pytest tests/ -m "$marker" -k 'not test_best_response_walk_runs' -q --tb=short
-      - name: Generate fresh serving parity fixtures and require zero skips
-        run: |
-          docker run --rm --entrypoint sh allin:test -ec '
-            python -c "import allin_core; assert hasattr(allin_core, \"rank_batch\")"
-            cd /app/backend/bot
-            python scripts/export_rust_fixtures.py --quick --only eval_rank7,buckets,buckets_v3,keys,keys_spr,engine,engine_pj,river_showdown,river_tree,river_cfr,river_gadget
-            cd /app/backend/core-rs
-            ALLIN_PARITY_STRICT=1 python -m pytest parity/test_parity.py -k "not mccfr" -q --junitxml=/tmp/parity.xml
-            python -c "import xml.etree.ElementTree as E; t=E.parse(\"/tmp/parity.xml\").getroot(); s=list(t.iter(\"testsuite\")); assert sum(int(x.get(\"tests\",0)) for x in s)>0; assert all(int(x.get(\"skipped\",0))==0 for x in s)"
-          '
-      - name: Build the exact non-root production image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          target: prod
-          load: true
-          tags: allin:validated
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: Verify selected SQLite and whole serving stack as production user
-        run: |
-          docker run --rm --entrypoint python allin:validated -c 'import os,sqlite3; assert os.getuid()==10001; c=sqlite3.connect("file:"+os.environ["ALLIN_BLUEPRINT_DB"]+"?mode=ro",uri=True); assert c.execute("PRAGMA journal_mode").fetchone()[0]=="delete"; assert c.execute("SELECT COUNT(*) FROM info_sets").fetchone()[0]>0; c.close()'
-          docker run -d --name allin-smoke -p 127.0.0.1:5000:5000 \
-            -e ALLIN_STORE_BACKEND=memory -e ALLIN_SESSION_STORE=memory \
-            -e ALLIN_EXPLOIT=1 -e ALLIN_AB_ARM=on -e ALLIN_EXPLOIT_DELTA=0.05 -e ALLIN_DEBUG_OVERLAY=0 \
-            -e ALLIN_RELEASE_MANIFEST_SHA256="$ALLIN_V3_MANIFEST_SHA256" \
-            -e ALLIN_GIT_SHA="${GITHUB_SHA:0:7}" allin:validated
-          trap 'docker logs allin-smoke; docker rm -f allin-smoke' EXIT
-          for i in $(seq 1 60); do
-            if curl --fail --silent http://127.0.0.1:5000/api/healthz > /tmp/v3-health.json; then
-              python backend/bot/scripts/check_v3_health.py --commit "${GITHUB_SHA:0:7}" /tmp/v3-health.json
-              exit 0
-            fi
-            sleep 2
-          done
-          echo '::error::Exact production image did not become healthy'; exit 1
-      # Only a deliberate main-branch deploy dispatch creates this temporary
-      # artifact. Promote these exact tested bytes, never a second untested build.
-      - name: Save validated production image for approved promotion
-        if: github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main'
-        run: docker save allin:validated | gzip > allin-prod.tar.gz
-      - uses: actions/upload-artifact@v4
-        if: github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main'
-        with:
-          name: validated-v3-image
-          path: allin-prod.tar.gz
-          retention-days: 1
-          compression-level: 0
+  backend-checks:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/backend-checks.yml
+    with:
+      deploy: true
 
-  # Built before the approval, so a frontend that does not build stops the whole deploy.
-  frontend:
-    if: github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main'
-    permissions:
-      contents: read
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - run: npm ci
-        working-directory: frontend
-      - run: npm run lint
-        working-directory: frontend
-      - run: npm run build
-        working-directory: frontend
-      - uses: actions/upload-artifact@v4
-        with:
-          name: validated-frontend
-          path: frontend/dist
-          retention-days: 1
+  # Built before the approval, so a site that does not build stops the whole deploy.
+  frontend-checks:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/frontend-checks.yml
+    with:
+      deploy: true
 
   deploy:
-    if: github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main'
-    needs: [validate, frontend]
+    if: github.ref == 'refs/heads/main'
+    needs: [backend-checks, frontend-checks]
     runs-on: ubuntu-latest
     timeout-minutes: 35
     environment: production
@@ -210,7 +53,7 @@ jobs:
         env:
           RESOURCE_COMMIT: ${{ vars.ALLIN_V3_RESOURCE_GATE_COMMIT }}
           RESOURCE_MANIFEST: ${{ vars.ALLIN_V3_RESOURCE_GATE_MANIFEST_SHA256 }}
-          REVIEWED_MANIFEST: ${{ needs.validate.outputs.manifest_sha256 }}
+          REVIEWED_MANIFEST: ${{ needs.backend-checks.outputs.manifest_sha256 }}
         run: python .github/scripts/load_test_gate.py
       - name: Reject stale production dispatches
         env:
@@ -234,7 +77,7 @@ jobs:
       - name: Deploy intended v3 configuration, preserving unrelated secrets
         id: deploy
         env:
-          REVIEWED_MANIFEST: ${{ needs.validate.outputs.manifest_sha256 }}
+          REVIEWED_MANIFEST: ${{ needs.backend-checks.outputs.manifest_sha256 }}
         run: |
           set -euo pipefail
           trap 'rm -f current.json containers.json endpoint.json' EXIT
@@ -281,7 +124,7 @@ jobs:
   # No environment of its own: it runs only after the approved backend deploy above has
   # passed its live health check, so that approval covers both.
   deploy-frontend:
-    if: github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main'
     needs: deploy
     runs-on: ubuntu-latest
     timeout-minutes: 15

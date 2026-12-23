@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 
 import numpy as np
@@ -115,11 +116,33 @@ def _workflow(name):
     return path.read_text()
 
 
+MAIN_ONLY="if: github.ref == 'refs/heads/main'"
+
+
+def _triggers(text):
+    """The `on:` block: what starts the workflow."""
+    return text.split('\non:\n',1)[1].split('\npermissions:\n',1)[0]
+
+
+def test_checks_never_deploy():
+    for name in ('backend-checks.yml','frontend-checks.yml'):
+        text=_workflow(name);on=_triggers(text)
+        assert 'pull_request:' in on and 'push:' not in on and 'workflow_dispatch' not in on
+        for word in ('configure-aws-credentials','wrangler-action','secrets.','id-token','environment:'):
+            assert word not in text
+    for name in ('backend-deploy.yml','frontend-deploy.yml'):
+        text=_workflow(name)
+        assert _triggers(text).strip()=='workflow_dispatch:'       # by hand only
+        jobs=text.split('\njobs:\n',1)[1]
+        assert jobs.count(MAIN_ONLY)==len(re.findall(r'^  [a-z-]+:$',jobs,re.M))
+
+
 def test_workflow_requires_manual_signoff_and_exact_validated_image():
-    workflow=_workflow('backend-deploy.yml')
-    validate,deploy=workflow.split('\n  deploy:\n',1)
-    assert 'aws-actions/configure-aws-credentials' not in validate
-    assert "if: github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main'" in deploy
+    validate=_workflow('backend-checks.yml')
+    before,deploy=_workflow('backend-deploy.yml').split('\n  deploy:\n',1)
+    deploy=deploy.split('\n  deploy-frontend:\n',1)[0]
+    assert 'uses: ./.github/workflows/backend-checks.yml\n    with:\n      deploy: true' in before
+    assert 'needs: [backend-checks, frontend-checks]' in deploy
     assert 'environment: production' in deploy
     assert 'ALLIN_V3_RESOURCE_GATE_COMMIT' in deploy and 'ALLIN_V3_RESOURCE_GATE_MANIFEST_SHA256' in deploy
     assert deploy.index('Require recorded production resource sign-off') < deploy.index('aws-actions/configure-aws-credentials')
@@ -137,24 +160,21 @@ def test_workflow_requires_manual_signoff_and_exact_validated_image():
 
 
 def test_frontend_promotion_is_manual_and_uses_validated_bundle():
-    text=_workflow('frontend-deploy.yml')
-    validate,deploy=text.split('\n  deploy:\n',1)
-    assert 'npm run lint' in validate and 'npm run build' in validate
-    assert 'cloudflare/wrangler-action' not in validate
-    assert "if: github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main'" in deploy
+    checks=_workflow('frontend-checks.yml')
+    assert 'npm run lint' in checks and 'npm run build' in checks and 'validated-frontend' in checks
+    before,deploy=_workflow('frontend-deploy.yml').split('\n  deploy:\n',1)
+    assert 'uses: ./.github/workflows/frontend-checks.yml\n    with:\n      deploy: true' in before
+    assert 'needs: frontend-checks\n' in deploy
     assert 'environment: production' in deploy and 'validated-frontend' in deploy
 
 
 def test_full_deploy_ships_the_frontend_only_after_the_approved_backend():
-    jobs=_workflow('backend-deploy.yml').split('\njobs:\n',1)[1]
-    build,rest=jobs.split('\n  frontend:\n',1)[1].split('\n  deploy:\n',1)
-    backend,publish=rest.split('\n  deploy-frontend:\n',1)
-    guard="if: github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main'"
-    assert 'npm run lint' in build and 'npm run build' in build and 'validated-frontend' in build
-    assert 'needs: [validate, frontend]' in backend and 'environment: production' in backend
-    assert guard in publish and 'needs: deploy\n' in publish and 'validated-frontend' in publish
+    text=_workflow('backend-deploy.yml')
+    before,publish=text.split('\n  deploy-frontend:\n',1)
+    assert 'uses: ./.github/workflows/frontend-checks.yml\n    with:\n      deploy: true' in before
+    assert 'needs: deploy\n' in publish and 'validated-frontend' in publish
     assert 'Reject a stale production dispatch' in publish and 'id-token' not in publish
-    assert jobs.count('cloudflare/wrangler-action')==1 and 'cloudflare/wrangler-action' in publish
+    assert text.count('cloudflare/wrangler-action')==1 and 'cloudflare/wrangler-action' in publish
 
 
 def _gate():
