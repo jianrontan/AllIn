@@ -10,10 +10,40 @@ wasn't caught earlier, retrain impact, and lessons. Append new bugs at the top.
 
 ---
 
+## BUG-048 — A repeated check could play a second move
+
+- **Date:** 2026-12-23 · **Area:** API (`strategy_api.py`), frontend (`AiGame.jsx`) ·
+  **Severity:** low · **Status:** fixed (PR 13), deployed 2026-12-23
+- **Symptom:** the same `check` request sent twice was accepted twice. In the big blind after
+  the bot limps, the first check deals the flop and it is still the player's turn, so the
+  repeat also checked the flop. Found by replaying actions on the engine; never seen in
+  production. The page ignores clicks while a request is in flight, so it would take a
+  delayed or replayed request.
+- **Root cause:** `/api/game/action` said what to do but not which state of the hand it was
+  for. The session lock makes two requests take turns; it cannot tell that the second is a
+  copy. Other repeats were refused only by luck: after a raise or fold it is no longer the
+  player's turn, and after a call there is nothing left to call.
+- **Walkthrough:** hand at move 7. Check (7) is played and saved as move 8. The copy still says
+  7. Before: played as a flop check. Now: 7 is not 8, so 409 and nothing changes.
+- **Fix:** optimistic concurrency. `_persist` adds 1 to `move_number` on every save and
+  `_game_view` returns it as `moveNumber`; the page sends back the number of the hand on
+  screen, and `game_action` refuses a different one. Details that matter:
+  - The comparison is inside the lock. Before it, two requests arriving together both see 7,
+    both pass, then play one after the other (check-then-act).
+  - The number never resets between hands, or an old request could match again.
+  - A missing number is accepted, so tabs opened before the deploy keep working.
+  - `bot-action` carries no number: a repeat cannot make a choice for the player.
+- **Why not caught:** the tests sent each action once, and the obvious repeats are refused.
+  `test_move_number.py` now covers the repeat, a real second check, a missing or junk number,
+  a game saved before the deploy, and two requests at the same moment.
+- **Retrain:** none. No bot code changed, so no new load test either.
+- **Lesson:** a lock gives order, not identity. If a request depends on what the client saw,
+  make it say which version it saw.
+
 ## BUG-047 — A temporary error on page load abandoned the player's game
 
 - **Date:** 2026-12-22 (Codex post-launch review) · **Area:** frontend (`AiGame.jsx`) ·
-  **Severity:** medium · **Status:** fixed on rust-core; live since 2026-06-09 until deployed
+  **Severity:** medium · **Status:** fixed; live from 2026-06-09 until the 2026-12-22 deploy
 - **Symptom:** opening the game page while the server was busy (503) or unreachable dealt a new
   game. The hand in progress was left behind, and the inactivity sweeper later folded and
   counted it.
@@ -27,7 +57,7 @@ wasn't caught earlier, retrain impact, and lessons. Append new bugs at the top.
 ## BUG-046 — Session reads could return the state before the last write
 
 - **Date:** 2026-12-22 (Codex post-launch review) · **Area:** `DynamoDBSessionStore.get` ·
-  **Severity:** high · **Status:** fixed on rust-core; live since 2026-06-08 until deployed
+  **Severity:** high · **Status:** fixed; live from 2026-06-08 until the 2026-12-22 deploy
 - **Symptom:** none confirmed in production. In a simulation, a repeated fold returned 200
   twice and recorded two losses. A stale read could also rewind play or 404 a new session.
 - **Root cause:** `get_item` without `ConsistentRead=True` is eventually consistent. The session
