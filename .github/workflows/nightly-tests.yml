@@ -6,11 +6,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-  # Reusable workflow declares a manual-only deploy job with this permission.
-  # Its validate job explicitly keeps contents:read; this caller has no deploy input.
-  id-token: write
 jobs:
   validate:
-    uses: ./.github/workflows/backend-deploy.yml
+    uses: ./.github/workflows/backend-checks.yml
     with:
       full_tests: true

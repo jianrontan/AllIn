@@ -12,12 +12,12 @@ For **day-to-day operations** (rotating IAM keys, upgrading the blueprint,
 diagnosing CI failures, dev workflow) — that's in
 `docs/private/MAINTENANCE.md` (gitignored, author-only).
 
-> **Current release path (v3, 2026-12-22).** Backend pushes and pull requests validate
-> only. Production changes require a manual main-branch dispatch with `deploy=true`, the
-> `production` environment's approval rules, and exact commit/manifest resource-test pins.
-> The validated image is promoted rather than rebuilt after approval. Frontend pushes also
-> build/lint only; the same run and approval then publish the tested frontend bundle (a
-> separate frontend workflow remains for site-only changes). The original v1 launch sequence below is historical. The v3 cutover
+> **Current release path (v3, 2026-12-22).** Pull requests run checks
+> only, and merging runs nothing. Production changes require a manual run of the "Deploy"
+> workflow on `main`, the `production` environment's approval rules, and exact
+> commit/manifest resource-test pins. The validated image is promoted rather than rebuilt
+> after approval, and the same run and approval then publish the tested frontend bundle
+> ("Deploy site only" remains for site-only changes). The original v1 launch sequence below is historical. The v3 cutover
 > checklist is under "December 2026 v3 release preparation and remaining gates" below.
 
 ## Environment variables (deploy-relevant)
@@ -360,18 +360,26 @@ is `/api/game/new` at 30/min to defeat +EV-counter farming via rotating UUIDs.
 
 ### CI/CD replacement (everyday deploys)
 
-Since the v3 release work, a push or pull request only **validates**; deploying is a manual
-"Run workflow" on `main` with `deploy` ticked, approved in the `production` environment.
-**One run ships both halves on one approval**: "Validate and deploy (backend + frontend)"
-rolls out the backend, then publishes the frontend once the live health check passes. Use
-"Frontend validate and deploy" only for site-only changes (minutes, no server restart).
-If only the frontend step fails, "Re-run failed jobs" within a day, or run the frontend workflow.
+Checks and deploys are separate workflows:
 
+| Workflow | File | Starts when |
+|---|---|---|
+| Backend checks | `backend-checks.yml` | A pull request changes the backend, Docker files or workflows |
+| Frontend checks | `frontend-checks.yml` | A pull request changes the frontend |
+| **Deploy** | `backend-deploy.yml` | You click "Run workflow" on `main`, then approve |
+| Deploy site only | `frontend-deploy.yml` | The same, for site-only changes (minutes, no server restart) |
+| Nightly tests | `nightly-tests.yml` | Every night on `main`, including the slow tests |
 
-- `.github/workflows/backend-deploy.yml` — validate: fetches the pinned `assets-v3` bundle
+Merging runs nothing: the pull request has just run the checks, and every deploy repeats them
+on the exact commit it ships. **One Deploy run ships both halves on one approval**: the
+backend, then the frontend once the live health check passes. If only the frontend step
+fails, "Re-run failed jobs" within a day, or run "Deploy site only".
+
+- `.github/workflows/backend-checks.yml` — fetches the pinned `assets-v3` bundle
   (`ALLIN_V3_MANIFEST_SHA256`), runs the Dockerfile's test stages (pytest, native Rust
   tests, parity), builds the `prod` image and runs `scripts/check_v3_health.py` against it.
-  Deploy (main only): refuses unless main's HEAD is the dispatched commit and it needs no new
+- `.github/workflows/backend-deploy.yml` — runs both sets of checks, then waits for approval.
+  Main only. It refuses unless main's HEAD is the dispatched commit and it needs no new
   load test (below), pushes the exact validated image to ECR, merges the v3 serving env over the current
   Lightsail deployment (other env vars and secrets are kept), creates the deployment and
   polls the live `/api/healthz` with the same health checker. It then publishes the frontend
@@ -382,13 +390,13 @@ If only the frontend step fails, "Re-run failed jobs" within a day, or run the f
   leaderboard stores, tests, scripts, docs, frontend and workflows. Anything else (bot code, solver,
   Rust core, dependencies, Dockerfile, entrypoint, abstractions), a changed serving setting in
   the workflow, or a release manifest other than `ALLIN_V3_RESOURCE_GATE_MANIFEST_SHA256` needs
-  one. Every run prints the answer; a deploy run fails on it before the long checks. After a
+  one. Every backend check prints the answer; a deploy run fails on it before the long checks. After a
   test passes, set the commit variable to the tested commit (full SHA); leave it alone otherwise.
   An API change that adds caching, threads or heavy work deserves a load test even though the
   script lets it through.
-- `.github/workflows/frontend-deploy.yml` — validate: `npm ci`, lint, build. Deploy (main
-  only, newest commit only): publishes that built bundle with `wrangler pages deploy`. For
-  site-only changes; the workflow above already includes the frontend.
+- `.github/workflows/frontend-checks.yml` — `npm ci`, lint, build.
+- `.github/workflows/frontend-deploy.yml` — runs the frontend checks, then after approval
+  publishes that built bundle with `wrangler pages deploy` (main only, newest commit only).
 
 AWS auth in both flows is OIDC via the IAM role `github-actions-allin-deploy` — no
 long-lived AWS access keys in GitHub Secrets. CF auth uses the `CLOUDFLARE_API_TOKEN`
