@@ -619,7 +619,7 @@ function AiGame() {
         return ok;
     };
 
-    const doAction = (action) => run(() => sendGameAction(view.sessionId, action));
+    const doAction = (action) => run(() => sendGameAction(view.sessionId, action, { moveNumber: view.moveNumber }));
     const dealNext = () => run(() => nextHand(view.sessionId));
 
     // Recover from a transient network error mid-hand: re-fetch authoritative
@@ -660,7 +660,7 @@ function AiGame() {
         const amt = customAmtNum;
         // Clear the input only after the bet is accepted, so a rejected bet keeps
         // what was typed for an easy retry.
-        const ok = await run(() => sendGameAction(view.sessionId, action, { amountBb: amt }));
+        const ok = await run(() => sendGameAction(view.sessionId, action, { amountBb: amt, moveNumber: view.moveNumber }));
         if (ok) setCustomAmt('');
     };
 
@@ -702,7 +702,7 @@ function AiGame() {
         if (leaving) return;                    // guard a fast double-click
         setLeaving(true);
         try {
-            if (view.toAct === 'you') await sendGameAction(view.sessionId, 'fold');
+            if (view.toAct === 'you') await sendGameAction(view.sessionId, 'fold', { moveNumber: view.moveNumber });
         } catch {
             // Ignore — the inactivity sweeper folds it server-side as a backstop.
         }

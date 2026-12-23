@@ -1343,7 +1343,15 @@ def _persist(session):
         d['inactivity_deadline'] = time.time() + _INACTIVITY_DEADLINE_SECONDS
     else:
         d.pop('inactivity_deadline', None)
+    d['move_number'] = d.get('move_number', 0) + 1
     SESSIONS.put(d['session_id'], session.to_dict())
+
+
+def _game_view(session):
+    """What the browser gets after every game request."""
+    view = _redact_view(session.public_view(debug=_DEBUG_OVERLAY))
+    view["moveNumber"] = session.data.get('move_number', 0)
+    return view
 
 
 def _resolve_abandoned(session):
@@ -1572,7 +1580,7 @@ def game_new():
         _run_bot(session)                    # bot may act first (when it is SB)
         _record_hand_end(session, pre_status, pre_net)   # rare: bot folds hand 1 outright
         _persist(session)
-        view = _redact_view(session.public_view(debug=_DEBUG_OVERLAY))
+        view = _game_view(session)
     view['playerId'] = player_id
     return jsonify(view)
 
@@ -1588,7 +1596,7 @@ def game_state():
         session, err = _load_session(session_id, player_id)
         if err:
             return err
-        return jsonify(_redact_view(session.public_view(debug=_DEBUG_OVERLAY)))
+        return jsonify(_game_view(session))
 
 
 @app.route('/api/game/action', methods=['POST'])
@@ -1609,6 +1617,10 @@ def game_action():
         session, err = _load_session(session_id, player_id)
         if err:
             return err
+
+        sent = data.get("moveNumber")
+        if sent is not None and sent != session.data.get("move_number", 0):
+            return jsonify({"error": "duplicate request"}), 409
 
         if not session.is_human_turn():
             return jsonify({"error": "not your turn"}), 409
@@ -1638,7 +1650,7 @@ def game_action():
 
         _record_hand_end(session, pre_status, pre_net)
         _persist(session)
-        return jsonify(_redact_view(session.public_view(debug=_DEBUG_OVERLAY)))
+        return jsonify(_game_view(session))
 
 
 @app.route('/api/game/bot-action', methods=['POST'])
@@ -1671,7 +1683,7 @@ def game_bot_action():
             return jsonify({"error": str(e)}), 400
         _record_hand_end(session, pre_status, pre_net)
         _persist(session)
-        return jsonify(_redact_view(session.public_view(debug=_DEBUG_OVERLAY)))
+        return jsonify(_game_view(session))
 
 
 @app.route('/api/game/next-hand', methods=['POST'])
@@ -1702,7 +1714,7 @@ def game_next_hand():
             return jsonify({"error": str(e)}), 400
         _record_hand_end(session, pre_status, pre_net)
         _persist(session)
-        return jsonify(_redact_view(session.public_view(debug=_DEBUG_OVERLAY)))
+        return jsonify(_game_view(session))
 
 
 # =============================================================================
