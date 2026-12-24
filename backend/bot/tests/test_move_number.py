@@ -7,6 +7,12 @@ import pytest
 from .test_inactivity_sweep import call, s, _new_game
 
 
+@pytest.fixture(autouse=True)
+def _no_rate_limit(monkeypatch):
+    """The API allows 20 new games a minute per IP, and all the API tests share one IP."""
+    monkeypatch.setattr(s, '_rate_limited', lambda *a, **kw: False)
+
+
 def _big_blind_after_limp(monkeypatch, pid):
     """Hand 2: you're the big blind, the bot has just limped, and you can check."""
     monkeypatch.setattr(s.BOT, 'decide',
